@@ -205,9 +205,7 @@ export function injectLibertyStyles(): void {
     .sl-overlay button:focus-visible,
     .sl-overlay input:focus-visible,
     .sl-overlay select:focus-visible,
-    .sl-overlay textarea:focus-visible,
-    .sl-dock button:focus-visible,
-    .sl-dock input:focus-visible {
+    .sl-overlay textarea:focus-visible {
       outline: 2px solid var(--spice-button-active, #1ed760);
       outline-offset: 2px;
     }
@@ -361,54 +359,6 @@ export function injectLibertyStyles(): void {
       font-size: 13px;
       cursor: pointer;
       user-select: none;
-    }
-
-    .sl-dock {
-      position: fixed;
-      left: 50%;
-      bottom: 94px;
-      transform: translateX(-50%);
-      z-index: 9500;
-      width: min(760px, calc(100vw - 32px));
-      background: rgba(24, 24, 24, 0.96);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(29, 185, 84, 0.5);
-      border-radius: 12px;
-      padding: 10px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
-      color: var(--spice-text, #ffffff);
-      font-family: var(--font-family, "Spotify Mix UI", system-ui, sans-serif);
-    }
-
-    .sl-dock-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .sl-dock-controls {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .sl-dock-progress {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 11px;
-      color: var(--spice-subtext, #b3b3b3);
-      font-variant-numeric: tabular-nums;
-    }
-
-    .sl-dock-range {
-      flex: 1;
-      accent-color: var(--spice-button, #1db954);
-      cursor: pointer;
     }
   `;
   document.head.appendChild(style);

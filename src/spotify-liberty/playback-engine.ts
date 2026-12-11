@@ -681,22 +681,14 @@ export class PlaybackEngine {
   }
 
   private handleStoreChanged(): void {
-    if (this.state.mode !== "replacement" || !this.state.activeRecord) return;
-    const settings = this.store.getSettings();
-    const freshRecord = this.store.getTrackById(this.state.activeRecord.id);
+    if (this.state.mode !== "replacement" || !this.state.activeRecord || !this.state.replacedSpotifyId) return;
+    const resolved = this.store.findReplacementForSpotifyTrack(this.state.replacedSpotifyId);
 
-    const stillActive =
-      settings.globalReplacementsEnabled &&
-      freshRecord &&
-      freshRecord.replacementEnabled &&
-      freshRecord.spotifyMatchStatus !== "mismatch" &&
-      freshRecord.spotifyTrackId === this.state.replacedSpotifyId;
-
-    if (!stillActive) {
+    if (!resolved) {
       // Replacement was disabled or deleted during playback -> restore native Spotify playback cleanly
       this.disableCurrentReplacementAndResumeSpotify();
-    } else if (freshRecord) {
-      this.setState({ activeRecord: freshRecord });
+    } else {
+      this.setState({ activeRecord: resolved });
     }
   }
 

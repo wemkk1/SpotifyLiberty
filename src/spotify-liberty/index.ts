@@ -3,7 +3,7 @@ import { parseSpotifyTrackInput } from "../liberty-db/parser";
 import { LibertyDbStore } from "../liberty-db/store";
 import { HtmlAudioAdapter, PlaybackEngine } from "./playback-engine";
 import { attachSpicetifyListeners, SpicetifyBridge } from "./sp-bridge";
-import { LibertyDockBar } from "./ui/dock-bar";
+import { NativePlaybarBridge } from "./ui/native-playbar-bridge";
 import { LibertyPanel } from "./ui/panel";
 import { injectLibertyStyles } from "./ui/styles";
 
@@ -47,9 +47,10 @@ async function bootstrap(): Promise<void> {
   );
 
   const panel = new LibertyPanel(store, engine);
-  const dockBar = new LibertyDockBar(engine, store, () => panel.open());
+  // Direct integration with Spotify Desktop's native Playbar (no floating Liberty dock bar!)
+  const nativePlaybar = new NativePlaybarBridge(engine);
 
-  // Topbar button to open SpotifyLiberty
+  // Topbar button to open SpotifyLiberty settings/library
   try {
     new Spicetify.Topbar.Button(
       "SpotifyLiberty — Замены и личная библиотека",
@@ -60,7 +61,7 @@ async function bootstrap(): Promise<void> {
     console.warn("[SpotifyLiberty] Topbar.Button registration failed:", err);
   }
 
-  // Playbar status widget (highlights when replacement/library is active)
+  // Native Playbar status widget next to track info (glows green when original replacement is playing)
   try {
     if (Spicetify.Playbar?.Widget) {
       const widget = new Spicetify.Playbar.Widget(
@@ -72,12 +73,13 @@ async function bootstrap(): Promise<void> {
         true
       );
       engine.subscribe((st) => {
-        widget.active = st.mode !== "idle";
+        const show = store.getSettings().showActiveIndicator;
+        widget.active = show && st.mode !== "idle";
         widget.label =
           st.mode === "replacement" && st.activeRecord
-            ? `SpotifyLiberty: замена (${st.activeRecord.title})`
+            ? `SpotifyLiberty: играет оригинал (${st.activeRecord.title})`
             : st.mode === "library" && st.activeRecord
-              ? `SpotifyLiberty: библиотека (${st.activeRecord.title})`
+              ? `SpotifyLiberty: личная библиотека (${st.activeRecord.title})`
               : "SpotifyLiberty";
       });
     }
@@ -103,21 +105,27 @@ async function bootstrap(): Promise<void> {
 
   const detach = attachSpicetifyListeners(engine);
 
+  // Startup refresh of centralized SpotifyLibertyDB (with 30-min cooldown, preserving last valid cache on error)
+  if (store.getSettings().autoRefreshRemoteDb) {
+    void store.refreshRemoteDb(false);
+  }
+
   win.__SpotifyLiberty = {
-    version: "2.0.0",
+    version: "3.0.0",
     store,
     engine,
     openPanel: () => panel.open(),
     recheckRecord: (id: string) => panel.recheckRecord(id),
     recheckAll: () => panel.recheckAllRecords(),
+    refreshRemoteDb: (force = true) => store.refreshRemoteDb(force),
     destroy: () => {
       detach();
-      dockBar.destroy();
+      nativePlaybar.destroy();
       panel.close();
     },
   };
 
-  console.info("[SpotifyLiberty] Initialized successfully.");
+  console.info("[SpotifyLiberty] Initialized v3.0.0 (native playbar + SpotifyLibertyDB).");
 }
 
 void bootstrap();

@@ -79,6 +79,11 @@ export function buildLibertyDbExport(
       globalReplacementsEnabled: Boolean(settings.globalReplacementsEnabled),
       fallbackToSpotifyOnError: Boolean(settings.fallbackToSpotifyOnError),
       showActiveIndicator: Boolean(settings.showActiveIndicator),
+      remoteLibertyDbUrl: settings.remoteLibertyDbUrl || DEFAULT_SETTINGS.remoteLibertyDbUrl,
+      autoRefreshRemoteDb:
+        typeof settings.autoRefreshRemoteDb === "boolean"
+          ? settings.autoRefreshRemoteDb
+          : DEFAULT_SETTINGS.autoRefreshRemoteDb,
       ymLibertyDbUrl: settings.ymLibertyDbUrl || DEFAULT_SETTINGS.ymLibertyDbUrl,
     },
     tracks: sanitizedTracks,
@@ -400,6 +405,14 @@ export function importLibertyDbJson(
         typeof s.showActiveIndicator === "boolean"
           ? s.showActiveIndicator
           : nextSettings.showActiveIndicator,
+      remoteLibertyDbUrl:
+        typeof s.remoteLibertyDbUrl === "string" && validateHttpsAudioUrl(s.remoteLibertyDbUrl).valid
+          ? s.remoteLibertyDbUrl.trim()
+          : nextSettings.remoteLibertyDbUrl,
+      autoRefreshRemoteDb:
+        typeof s.autoRefreshRemoteDb === "boolean"
+          ? s.autoRefreshRemoteDb
+          : nextSettings.autoRefreshRemoteDb,
       ymLibertyDbUrl:
         typeof s.ymLibertyDbUrl === "string" && validateHttpsAudioUrl(s.ymLibertyDbUrl).valid
           ? s.ymLibertyDbUrl.trim()

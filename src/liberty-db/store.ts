@@ -8,6 +8,7 @@ import {
 import { findExplicitReplacement, findMatchSuggestions } from "./matcher";
 import { deleteStoredMedia } from "./media-storage";
 import { generateRecordId, parseSpotifyTrackInput } from "./parser";
+import { RemoteLibertyDbClient, remoteEntryToTrackRecord } from "./remote-db";
 import type { VerificationResult } from "./spotify-verifier";
 import {
   DEFAULT_SETTINGS,
@@ -103,10 +104,29 @@ export class LibertyDbStore {
   private settings: LibertySettings = { ...DEFAULT_SETTINGS };
   private listeners = new Set<StoreListener>();
   private storage: StorageBackend;
+  private remoteDb: RemoteLibertyDbClient;
 
-  constructor(storage?: StorageBackend) {
+  constructor(storage?: StorageBackend, remoteDb?: RemoteLibertyDbClient) {
     this.storage = storage ?? getDefaultStorage();
+    this.remoteDb = remoteDb ?? new RemoteLibertyDbClient(this.storage);
+    this.remoteDb.subscribe(() => {
+      for (const listener of this.listeners) {
+        try {
+          listener();
+        } catch (err) {
+          console.error("[SpotifyLiberty] Store listener error:", err);
+        }
+      }
+    });
     this.load();
+  }
+
+  getRemoteDb(): RemoteLibertyDbClient {
+    return this.remoteDb;
+  }
+
+  async refreshRemoteDb(force = false): Promise<{ ok: boolean; updated: boolean; message: string }> {
+    return this.remoteDb.refresh(this.settings.remoteLibertyDbUrl, force);
   }
 
   private load(): void {
@@ -349,8 +369,30 @@ export class LibertyDbStore {
     });
   }
 
+  /**
+   * Resolves active replacement by Spotify Track ID with explicit priority:
+   * 1. User's local LibertyDB record (if present & enabled -> plays user's record;
+   *    if present & explicitly disabled -> suppresses remote DB for this track!).
+   * 2. Cached verified entry from remote SpotifyLibertyDB.
+   */
   findReplacementForSpotifyTrack(spotifyIdOrUri: string | null | undefined): LibertyTrackRecord | null {
-    return findExplicitReplacement(this.tracks, spotifyIdOrUri, this.settings.globalReplacementsEnabled);
+    if (!this.settings.globalReplacementsEnabled || !spotifyIdOrUri) return null;
+    const parsed = parseSpotifyTrackInput(spotifyIdOrUri);
+    if (!parsed) return null;
+
+    // Priority 1: User's own records / overrides
+    const userOverride = this.tracks.find((t) => t.spotifyTrackId === parsed.id);
+    if (userOverride) {
+      return findExplicitReplacement([userOverride], parsed.id, true);
+    }
+
+    // Priority 2: Remote SpotifyLibertyDB verified entry
+    const remoteEntry = this.remoteDb.getBySpotifyTrackId(parsed.id);
+    if (remoteEntry) {
+      return remoteEntryToTrackRecord(remoteEntry);
+    }
+
+    return null;
   }
 
   findSuggestionsForTrack(meta: PlaybackTrackMeta): MatchCandidate[] {

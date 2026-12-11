@@ -361,7 +361,10 @@ export class LibertyPanel {
     tabs.className = "sl-tabs";
     tabs.setAttribute("role", "tablist");
     const tabDefs: Array<{ id: PanelTab; label: string }> = [
-      { id: "replacements", label: `Замены (${this.store.getReplacements().length})` },
+      {
+        id: "replacements",
+        label: `Замены (${this.store.getReplacements().length + this.store.getRemoteDb().getState().activeCount})`,
+      },
       { id: "library", label: `Личная библиотека (${this.store.getLibraryTracks().length})` },
       { id: "import_export", label: "Импорт / Экспорт" },
       { id: "settings", label: "Настройки" },
@@ -525,6 +528,63 @@ export class LibertyPanel {
 
     body.appendChild(toolbar);
 
+    // Centralized SpotifyLibertyDB status & manual refresh card
+    const remoteState = this.store.getRemoteDb().getState();
+    const remoteCard = document.createElement("div");
+    remoteCard.className = "sl-card";
+    const remoteRow = document.createElement("div");
+    remoteRow.className = "sl-toolbar";
+    remoteRow.style.justifyContent = "space-between";
+
+    const remoteInfo = document.createElement("div");
+    remoteInfo.style.display = "flex";
+    remoteInfo.style.flexDirection = "column";
+    remoteInfo.style.gap = "2px";
+
+    const remoteHead = document.createElement("strong");
+    remoteHead.style.fontSize = "13px";
+    remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} • Активных проверенных замен: ${remoteState.activeCount}`;
+    remoteInfo.appendChild(remoteHead);
+
+    const remoteSub = document.createElement("div");
+    remoteSub.className = "sl-hint";
+    const updatedStr = remoteState.fetchedAt
+      ? new Date(remoteState.fetchedAt).toLocaleString("ru-RU")
+      : "ещё не загружалась";
+    remoteSub.textContent = `Обновлено: ${updatedStr} • Пользовательские записи имеют приоритет над удалённой базой`;
+    remoteInfo.appendChild(remoteSub);
+
+    if (remoteState.lastError) {
+      const errHint = document.createElement("div");
+      errHint.className = "sl-hint";
+      errHint.style.color = "#fca5a5";
+      errHint.textContent = remoteState.lastError;
+      remoteInfo.appendChild(errHint);
+    }
+
+    remoteRow.appendChild(remoteInfo);
+
+    const refreshDbBtn = document.createElement("button");
+    refreshDbBtn.type = "button";
+    refreshDbBtn.className = "sl-btn sl-btn-sm";
+    refreshDbBtn.disabled = this.busy;
+    refreshDbBtn.textContent = "Обновить базу";
+    refreshDbBtn.onclick = async () => {
+      this.busy = true;
+      this.statusMessage = { ok: true, text: "Обновление SpotifyLibertyDB…" };
+      this.render();
+      try {
+        const res = await this.store.refreshRemoteDb(true);
+        this.statusMessage = { ok: res.ok, text: res.message };
+      } finally {
+        this.busy = false;
+        this.render();
+      }
+    };
+    remoteRow.appendChild(refreshDbBtn);
+    remoteCard.appendChild(remoteRow);
+    body.appendChild(remoteCard);
+
     // Suggestions for currently playing Spotify track
     if (engState.suggestions.length > 0 && engState.currentSpotifyMeta?.spotifyTrackId) {
       const card = document.createElement("div");
@@ -565,7 +625,7 @@ export class LibertyPanel {
     }
 
     const q = this.searchQuery.trim().toLowerCase();
-    const list = this.store.getReplacements().filter((r) => {
+    const localList = this.store.getReplacements().filter((r) => {
       if (!q) return true;
       return (
         r.title.toLowerCase().includes(q) ||
@@ -575,28 +635,126 @@ export class LibertyPanel {
       );
     });
 
-    if (list.length === 0) {
+    const localSpIds = new Set(
+      this.store
+        .getTracks()
+        .map((t) => t.spotifyTrackId)
+        .filter((x): x is string => Boolean(x))
+    );
+    const remoteList = this.store
+      .getRemoteDb()
+      .getAllEntries()
+      .filter((e) => !localSpIds.has(e.spotifyTrackId))
+      .filter((e) => {
+        if (!q) return true;
+        return (
+          e.title.toLowerCase().includes(q) ||
+          e.artists.join(", ").toLowerCase().includes(q) ||
+          e.spotifyTrackId.toLowerCase().includes(q) ||
+          (e.yandexTrackId && e.yandexTrackId.toLowerCase().includes(q))
+        );
+      });
+
+    if (localList.length === 0 && remoteList.length === 0) {
       const empty = document.createElement("div");
       empty.className = "sl-empty";
       empty.textContent = q
         ? "По запросу ничего не найдено."
-        : "Замен пока нет. Нажмите «+ Добавить» или импортируйте каталог YM Liberty / LibertyDB.";
+        : "Замен пока нет. Нажмите «Обновить базу» (SpotifyLibertyDB) или «+ Добавить».";
       body.appendChild(empty);
       return;
     }
 
     const listEl = document.createElement("div");
     listEl.className = "sl-track-list";
-    const visible = list.slice(0, 150);
-    for (const rec of visible) {
+    const visibleLocal = localList.slice(0, 100);
+    for (const rec of visibleLocal) {
       listEl.appendChild(this.renderTrackRow(rec, "replacements"));
     }
+
+    const visibleRemote = remoteList.slice(0, Math.max(0, 120 - visibleLocal.length));
+    for (const entry of visibleRemote) {
+      const rRow = document.createElement("div");
+      rRow.className = "sl-track-row";
+
+      const info = document.createElement("div");
+      info.className = "sl-track-info";
+      const t = document.createElement("div");
+      t.className = "sl-track-title";
+      t.textContent = entry.title + (entry.version ? ` (${entry.version})` : "");
+      info.appendChild(t);
+
+      const s = document.createElement("div");
+      s.className = "sl-track-sub";
+      s.textContent = entry.artists.join(", ") + (entry.album ? ` • ${entry.album}` : "");
+      info.appendChild(s);
+
+      const meta = document.createElement("div");
+      meta.className = "sl-track-meta";
+      const b1 = document.createElement("span");
+      b1.className = "sl-badge";
+      b1.textContent = "SpotifyLibertyDB ✓";
+      meta.appendChild(b1);
+
+      const b2 = document.createElement("span");
+      b2.className = "sl-badge sl-badge-muted";
+      b2.textContent = `Spotify: ${entry.spotifyTrackId.slice(0, 8)}…`;
+      b2.title = entry.spotifyUri;
+      meta.appendChild(b2);
+
+      if (entry.yandexTrackId) {
+        const b3 = document.createElement("span");
+        b3.className = "sl-badge sl-badge-muted";
+        b3.textContent = `YM: ${entry.yandexTrackId}`;
+        meta.appendChild(b3);
+      }
+      info.appendChild(meta);
+      rRow.appendChild(info);
+
+      const acts = document.createElement("div");
+      acts.className = "sl-track-actions";
+      const disableBtn = document.createElement("button");
+      disableBtn.type = "button";
+      disableBtn.className = "sl-btn sl-btn-sm";
+      disableBtn.textContent = "Отключить";
+      disableBtn.title = "Создать пользовательское исключение (имеет приоритет над удалённой базой)";
+      disableBtn.onclick = () => {
+        this.store.addTrack({
+          spotifyTrackId: entry.spotifyTrackId,
+          yandexTrackId: entry.yandexTrackId,
+          spotifyMatchStatus: "verified",
+          spotifyMatchReason: "Отключено пользователем (приоритет над SpotifyLibertyDB).",
+          spotifyMatchManuallyConfirmed: true,
+          title: entry.title,
+          artist: entry.artists.join(", "),
+          album: entry.album,
+          version: entry.version,
+          coverUrl: null,
+          durationMs: entry.durationMs,
+          sourceType: "https_url",
+          audioUrl: entry.audioUrl,
+          mediaKey: null,
+          fileName: null,
+          mimeType: null,
+          inLibrary: false,
+          replacementEnabled: false,
+          origin: "ym-liberty-db",
+          originUrl: entry.audioUrl,
+        });
+      };
+      acts.appendChild(disableBtn);
+      rRow.appendChild(acts);
+      listEl.appendChild(rRow);
+    }
+
     body.appendChild(listEl);
 
-    if (list.length > visible.length) {
+    const totalFound = localList.length + remoteList.length;
+    const totalShown = visibleLocal.length + visibleRemote.length;
+    if (totalFound > totalShown) {
       const hint = document.createElement("div");
       hint.className = "sl-hint";
-      hint.textContent = `Показано ${visible.length} из ${list.length} записей. Используйте поиск для фильтрации.`;
+      hint.textContent = `Показано ${totalShown} из ${totalFound} записей. Используйте поиск для фильтрации.`;
       body.appendChild(hint);
     }
   }
@@ -704,6 +862,63 @@ export class LibertyPanel {
     }
 
     body.appendChild(toolbar);
+
+    // Centralized SpotifyLibertyDB status & manual refresh card
+    const remoteState = this.store.getRemoteDb().getState();
+    const remoteCard = document.createElement("div");
+    remoteCard.className = "sl-card";
+    const remoteRow = document.createElement("div");
+    remoteRow.className = "sl-toolbar";
+    remoteRow.style.justifyContent = "space-between";
+
+    const remoteInfo = document.createElement("div");
+    remoteInfo.style.display = "flex";
+    remoteInfo.style.flexDirection = "column";
+    remoteInfo.style.gap = "2px";
+
+    const remoteHead = document.createElement("strong");
+    remoteHead.style.fontSize = "13px";
+    remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} • Активных проверенных замен: ${remoteState.activeCount}`;
+    remoteInfo.appendChild(remoteHead);
+
+    const remoteSub = document.createElement("div");
+    remoteSub.className = "sl-hint";
+    const updatedStr = remoteState.fetchedAt
+      ? new Date(remoteState.fetchedAt).toLocaleString("ru-RU")
+      : "ещё не загружалась";
+    remoteSub.textContent = `Обновлено: ${updatedStr} • Пользовательские записи имеют приоритет над удалённой базой`;
+    remoteInfo.appendChild(remoteSub);
+
+    if (remoteState.lastError) {
+      const errHint = document.createElement("div");
+      errHint.className = "sl-hint";
+      errHint.style.color = "#fca5a5";
+      errHint.textContent = remoteState.lastError;
+      remoteInfo.appendChild(errHint);
+    }
+
+    remoteRow.appendChild(remoteInfo);
+
+    const refreshDbBtn = document.createElement("button");
+    refreshDbBtn.type = "button";
+    refreshDbBtn.className = "sl-btn sl-btn-sm";
+    refreshDbBtn.disabled = this.busy;
+    refreshDbBtn.textContent = "Обновить базу";
+    refreshDbBtn.onclick = async () => {
+      this.busy = true;
+      this.statusMessage = { ok: true, text: "Обновление SpotifyLibertyDB…" };
+      this.render();
+      try {
+        const res = await this.store.refreshRemoteDb(true);
+        this.statusMessage = { ok: res.ok, text: res.message };
+      } finally {
+        this.busy = false;
+        this.render();
+      }
+    };
+    remoteRow.appendChild(refreshDbBtn);
+    remoteCard.appendChild(remoteRow);
+    body.appendChild(remoteCard);
 
     if (list.length === 0) {
       const empty = document.createElement("div");
@@ -1463,12 +1678,23 @@ export class LibertyPanel {
     addToggle("Восстанавливать штатный трек Spotify при ошибке источника", settings.fallbackToSpotifyOnError, (v) =>
       this.store.updateSettings({ fallbackToSpotifyOnError: v })
     );
-    addToggle("Показывать нижнюю панель активного воспроизведения SpotifyLiberty", settings.showActiveIndicator, (v) =>
+    addToggle("Показывать индикатор активной замены в штатном плеере Spotify", settings.showActiveIndicator, (v) =>
       this.store.updateSettings({ showActiveIndicator: v })
+    );
+    addToggle("Автоматически обновлять SpotifyLibertyDB при запуске (не чаще раза в 30 мин)", settings.autoRefreshRemoteDb, (v) =>
+      this.store.updateSettings({ autoRefreshRemoteDb: v })
     );
 
     card.appendChild(
-      this.makeTextField("URL базы YM Liberty (list.json)", settings.ymLibertyDbUrl, "https://…", (v) => {
+      this.makeTextField("Основной URL базы SpotifyLibertyDB (list.json)", settings.remoteLibertyDbUrl, "https://raw.githubusercontent.com/…/SpotifyLibertyDB/main/list.json", (v) => {
+        if (validateHttpsAudioUrl(v).valid) {
+          this.store.updateSettings({ remoteLibertyDbUrl: v.trim() });
+        }
+      })
+    );
+
+    card.appendChild(
+      this.makeTextField("URL исходного каталога YM Liberty (list.json)", settings.ymLibertyDbUrl, "https://…", (v) => {
         if (validateHttpsAudioUrl(v).valid) {
           this.store.updateSettings({ ymLibertyDbUrl: v.trim() });
         }
@@ -1479,12 +1705,11 @@ export class LibertyPanel {
     const infoCard = document.createElement("div");
     infoCard.className = "sl-card";
     infoCard.innerHTML = `
-      <strong>Проверка Spotify ID и воспроизведение</strong>
+      <strong>Интеграция со штатным плеером и приоритет базы</strong>
       <div class="sl-hint">
-        • Поля <code>yandexTrackId</code> и <code>spotifyTrackId</code> хранятся раздельно. Замена срабатывает только по подтверждённому Spotify Track ID.<br/>
-        • Проверка учитывает название, исполнителей, версию (оригинал / ремикс / live / remaster / clean / explicit), длительность и ISRC.<br/>
-        • Неоднозначные совпадения не подтверждаются автоматически — для них показываются кандидаты с ручным выбором.<br/>
-        • Перемотка заменённого трека выполняется на панели SpotifyLiberty над нижней строкой плеера.
+        • Управление заменой (Play/Pause, пробел, прогресс и перемотка, громкость, Next/Prev, повтор, перемешивание и очередь) работает напрямую через штатную нижнюю панель Spotify.<br/>
+        • Пользовательские записи и отключения всегда имеют приоритет над удалённой базой SpotifyLibertyDB и сохраняются при её обновлении.<br/>
+        • При сетевой ошибке или повреждённом JSON сохраняется последний корректный локальный кеш SpotifyLibertyDB.
       </div>
     `;
     body.appendChild(infoCard);

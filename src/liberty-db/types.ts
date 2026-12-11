@@ -109,6 +109,8 @@ export interface LibertySettings {
   globalReplacementsEnabled: boolean;
   fallbackToSpotifyOnError: boolean;
   showActiveIndicator: boolean;
+  remoteLibertyDbUrl: string;
+  autoRefreshRemoteDb: boolean;
   ymLibertyDbUrl: string;
 }
 
@@ -148,9 +150,14 @@ export interface PlaybackTrackMeta {
   durationMs?: number;
 }
 
+export const DEFAULT_REMOTE_LIBERTY_DB_URL =
+  "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json";
+
 export const DEFAULT_SETTINGS: LibertySettings = {
   globalReplacementsEnabled: true,
   fallbackToSpotifyOnError: true,
   showActiveIndicator: true,
+  remoteLibertyDbUrl: DEFAULT_REMOTE_LIBERTY_DB_URL,
+  autoRefreshRemoteDb: true,
   ymLibertyDbUrl: DEFAULT_YM_LIBERTY_DB_URL,
 };
