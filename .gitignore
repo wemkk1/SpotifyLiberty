@@ -1,0 +1,32 @@
+# Dependencies & build/test caches
+node_modules/
+.test-dist/
+*.tsbuildinfo
+
+# Secrets, credentials, tokens, cookies
+.env
+.env.*
+*.pem
+*.key
+*token*
+*cookie*
+*secret*
+*credential*
+
+# Personal library, local audio files, and test assets
+test-assets/
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+*.aac
+*.opus
+liberty-db.local.json
+*.bak
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,19 @@
+{
+  "name": "spotify-liberty",
+  "version": "1.0.0",
+  "description": "SpotifyLiberty — Spicetify extension and LibertyDB for track version replacements and personal audio library on Spotify Desktop (Windows)",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/run-tests.mjs",
+    "generate-test-audio": "node scripts/generate-test-audio.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,1492 @@
+import { checkRecordSource, pickLocalAudioFile } from "../../liberty-db/media-storage";
+import { isYandexTrackId, parseSpotifyTrackInput, validateCoverUrl, validateHttpsAudioUrl } from "../../liberty-db/parser";
+import {
+  PublicYandexMetadataClient,
+  SpicetifyCatalogClient,
+  verifyTrackRecordAgainstSpotify,
+  type RecheckBatchStats,
+} from "../../liberty-db/spotify-verifier";
+import type { LibertyDbStore } from "../../liberty-db/store";
+import type { AudioSourceType, LibertyTrackRecord, SpotifyMatchStatus } from "../../liberty-db/types";
+import type { PlaybackEngine } from "../playback-engine";
+import { readSpicetifyTrackSnapshot } from "../sp-bridge";
+
+type PanelTab = "replacements" | "library" | "import_export" | "settings";
+type LibrarySort = "newest" | "title" | "artist";
+
+interface FormDraft {
+  editingId: string | null;
+  spotifyInput: string;
+  yandexTrackId: string;
+  title: string;
+  artist: string;
+  album: string;
+  version: string;
+  isrc: string;
+  coverUrl: string;
+  sourceType: AudioSourceType;
+  audioUrl: string;
+  mediaKey: string | null;
+  fileName: string | null;
+  mimeType: string | null;
+  inLibrary: boolean;
+  replacementEnabled: boolean;
+  origin: LibertyTrackRecord["origin"];
+  originUrl: string | null;
+}
+
+const KNOWN_YM_SAMPLES: Record<
+  string,
+  { title: string; artist: string; album?: string; durationMs?: number; version?: string }
+> = {
+  "48591491": { title: "ЧП", artist: "Баста, GUF", album: "Баста / Гуф", durationMs: 315170, version: "Оригинал" },
+  "48592076": { title: "Але, это Пакистан", artist: "АК-47", version: "YM Liberty" },
+  "48592086": { title: "Кругом тонирован", artist: "АК-47", version: "YM Liberty" },
+  "63607783": { title: "Если чё", artist: "4К", version: "YM Liberty" },
+  "63607788": { title: "Милиция", artist: "4К", version: "YM Liberty" },
+  "83215345": { title: "Холодное оружие", artist: "Sqwore, rizza", version: "YM Liberty" },
+  "97345805": { title: "Холодное оружие (Remix)", artist: "Sqwore, TREEPSIDE", version: "YM Liberty" },
+};
+
+function statusLabel(status: SpotifyMatchStatus): { text: string; cls: string } {
+  switch (status) {
+    case "verified":
+      return { text: "✓ Проверен", cls: "sl-badge" };
+    case "ambiguous":
+      return { text: "Нужен выбор", cls: "sl-badge sl-badge-warn" };
+    case "mismatch":
+      return { text: "Несовпадение ID", cls: "sl-badge sl-badge-warn" };
+    case "not_found":
+      return { text: "Не найден в Spotify", cls: "sl-badge sl-badge-muted" };
+    case "error":
+      return { text: "Ошибка проверки", cls: "sl-badge sl-badge-warn" };
+    default:
+      return { text: "Не проверен", cls: "sl-badge sl-badge-muted" };
+  }
+}
+
+function formatDurationMs(ms: number | null): string {
+  if (!ms || !Number.isFinite(ms)) return "—";
+  const sec = Math.round(ms / 1000);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${s < 10 ? "0" : ""}${s}`;
+}
+
+function makeEmptyDraft(forLibrary: boolean, presetSpotifyUri?: string): FormDraft {
+  return {
+    editingId: null,
+    spotifyInput: presetSpotifyUri || "",
+    yandexTrackId: "",
+    title: "",
+    artist: "",
+    album: "",
+    version: "",
+    isrc: "",
+    coverUrl: "",
+    sourceType: "local_handle",
+    audioUrl: "",
+    mediaKey: null,
+    fileName: null,
+    mimeType: null,
+    inLibrary: forLibrary,
+    replacementEnabled: Boolean(presetSpotifyUri),
+    origin: "manual",
+    originUrl: null,
+  };
+}
+
+function recordToDraft(r: LibertyTrackRecord): FormDraft {
+  return {
+    editingId: r.id,
+    spotifyInput: r.spotifyUri || r.spotifyTrackId || "",
+    yandexTrackId: r.yandexTrackId || "",
+    title: r.title,
+    artist: r.artist,
+    album: r.album || "",
+    version: r.version,
+    isrc: r.isrc || "",
+    coverUrl: r.coverUrl || "",
+    sourceType: r.sourceType,
+    audioUrl: r.audioUrl || "",
+    mediaKey: r.mediaKey,
+    fileName: r.fileName,
+    mimeType: r.mimeType,
+    inLibrary: r.inLibrary,
+    replacementEnabled: r.replacementEnabled,
+    origin: r.origin,
+    originUrl: r.originUrl,
+  };
+}
+
+export class LibertyPanel {
+  private store: LibertyDbStore;
+  private engine: PlaybackEngine;
+  private spotifyCatalog = new SpicetifyCatalogClient();
+  private yandexMeta = new PublicYandexMetadataClient();
+  private overlay: HTMLDivElement | null = null;
+  private activeTab: PanelTab = "replacements";
+  private searchQuery = "";
+  private librarySort: LibrarySort = "newest";
+  private draft: FormDraft | null = null;
+  private statusMessage: { ok: boolean; text: string } | null = null;
+  private busy = false;
+  private batchAbort: AbortController | null = null;
+  private batchProgress: string | null = null;
+  private ymFilterInput = "";
+  private unsubStore: (() => void) | null = null;
+  private unsubEngine: (() => void) | null = null;
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+
+  constructor(store: LibertyDbStore, engine: PlaybackEngine) {
+    this.store = store;
+    this.engine = engine;
+  }
+
+  isOpen(): boolean {
+    return this.overlay !== null;
+  }
+
+  open(tab?: PanelTab, presetSpotifyUri?: string): void {
+    if (tab) this.activeTab = tab;
+    if (presetSpotifyUri) {
+      const snap = readSpicetifyTrackSnapshot();
+      const draft = makeEmptyDraft(false, presetSpotifyUri);
+      if (snap && snap.uri === presetSpotifyUri) {
+        draft.title = snap.title;
+        draft.artist = snap.artist;
+      }
+      this.draft = draft;
+    }
+
+    if (!this.overlay) {
+      this.overlay = document.createElement("div");
+      this.overlay.className = "sl-overlay";
+      this.overlay.setAttribute("role", "dialog");
+      this.overlay.setAttribute("aria-modal", "true");
+      this.overlay.setAttribute("aria-label", "SpotifyLiberty — управление заменами и библиотекой");
+      this.overlay.addEventListener("click", (e) => {
+        if (e.target === this.overlay) this.close();
+      });
+      document.body.appendChild(this.overlay);
+
+      this.keyHandler = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          if (this.draft) {
+            this.draft = null;
+            this.statusMessage = null;
+            this.render();
+          } else {
+            this.close();
+          }
+        }
+      };
+      window.addEventListener("keydown", this.keyHandler);
+
+      this.unsubStore = this.store.subscribe(() => {
+        if (!this.draft) this.render();
+      });
+      this.unsubEngine = this.engine.subscribe(() => {
+        if (!this.draft) this.render();
+      });
+    }
+
+    this.render();
+  }
+
+  close(): void {
+    this.draft = null;
+    this.statusMessage = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.unsubEngine?.();
+    this.unsubEngine = null;
+    if (this.keyHandler) {
+      window.removeEventListener("keydown", this.keyHandler);
+      this.keyHandler = null;
+    }
+    this.overlay?.remove();
+    this.overlay = null;
+  }
+
+  async recheckRecord(recordId: string): Promise<void> {
+    const rec = this.store.getTrackById(recordId);
+    if (!rec) return;
+    this.busy = true;
+    this.statusMessage = { ok: true, text: `Проверка Spotify ID для «${rec.title}»…` };
+    this.render();
+    try {
+      const res = await verifyTrackRecordAgainstSpotify(rec, this.spotifyCatalog, this.yandexMeta);
+      this.store.applyVerificationResult(rec.id, res);
+      this.statusMessage = {
+        ok: res.spotifyMatchStatus === "verified",
+        text: `${res.enrichedTitle || rec.title}: ${res.spotifyMatchReason}`,
+      };
+      if (res.spotifyMatchStatus === "verified") {
+        const snap = readSpicetifyTrackSnapshot();
+        if (snap && !snap.isPaused) void this.engine.onSpotifySongChange(snap);
+      }
+    } catch (err: unknown) {
+      this.statusMessage = {
+        ok: false,
+        text: `Ошибка проверки: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  async recheckAllRecords(): Promise<RecheckBatchStats> {
+    const targets = this.store.getReplacements();
+    const stats: RecheckBatchStats = {
+      total: targets.length,
+      processed: 0,
+      verified: 0,
+      ambiguous: 0,
+      notFound: 0,
+      mismatch: 0,
+      errors: 0,
+      cancelled: false,
+    };
+    if (targets.length === 0) {
+      this.statusMessage = { ok: true, text: "Нет записей для перепроверки." };
+      this.render();
+      return stats;
+    }
+
+    this.batchAbort?.abort();
+    const abort = new AbortController();
+    this.batchAbort = abort;
+    this.busy = true;
+    this.batchProgress = `0 / ${targets.length}`;
+    this.render();
+
+    try {
+      for (const rec of targets) {
+        if (abort.signal.aborted) {
+          stats.cancelled = true;
+          break;
+        }
+        const fresh = this.store.getTrackById(rec.id);
+        if (!fresh) continue;
+
+        this.batchProgress = `${stats.processed + 1} / ${targets.length}: ${fresh.title}`;
+        this.render();
+
+        try {
+          const res = await verifyTrackRecordAgainstSpotify(
+            fresh,
+            this.spotifyCatalog,
+            this.yandexMeta,
+            abort.signal
+          );
+          this.store.applyVerificationResult(fresh.id, res);
+          stats.processed++;
+          if (res.spotifyMatchStatus === "verified") stats.verified++;
+          else if (res.spotifyMatchStatus === "ambiguous") stats.ambiguous++;
+          else if (res.spotifyMatchStatus === "not_found") stats.notFound++;
+          else if (res.spotifyMatchStatus === "mismatch") stats.mismatch++;
+          else stats.errors++;
+        } catch (err: unknown) {
+          if (err instanceof Error && err.name === "AbortError") {
+            stats.cancelled = true;
+            break;
+          }
+          stats.processed++;
+          stats.errors++;
+        }
+      }
+    } finally {
+      this.busy = false;
+      this.batchAbort = null;
+      this.batchProgress = null;
+      const prefix = stats.cancelled ? "Проверка остановлена (прогресс сохранён)" : "Перепроверка завершена";
+      this.statusMessage = {
+        ok: stats.errors === 0 && !stats.cancelled,
+        text: `${prefix}: проверено ${stats.processed}/${stats.total} — подтверждено ${stats.verified}, неоднозначных ${stats.ambiguous}, не найдено ${stats.notFound}, несовпадений ${stats.mismatch}, ошибок ${stats.errors}.`,
+      };
+      this.render();
+    }
+
+    return stats;
+  }
+
+  private render(): void {
+    if (!this.overlay) return;
+    const prevFocusId =
+      document.activeElement instanceof HTMLElement ? document.activeElement.getAttribute("data-sl-focus") : null;
+
+    const modal = document.createElement("div");
+    modal.className = "sl-modal";
+
+    // Header
+    const header = document.createElement("div");
+    header.className = "sl-header";
+
+    const titleGroup = document.createElement("div");
+    titleGroup.className = "sl-title-group";
+    titleGroup.innerHTML = `<svg class="sl-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.7 8 12 11.7 5.3 8 12 4.3zM5 9.8l6 3.3v6.5l-6-3.3V9.8zm8 9.8v-6.5l6-3.3v6.5l-6 3.3z"/></svg>`;
+    const h2 = document.createElement("h2");
+    h2.className = "sl-title";
+    h2.textContent = "SpotifyLiberty";
+    titleGroup.appendChild(h2);
+
+    const engState = this.engine.getState();
+    const settings = this.store.getSettings();
+    const badge = document.createElement("span");
+    badge.className = settings.globalReplacementsEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
+    badge.textContent =
+      engState.mode === "replacement"
+        ? "Замена играет"
+        : engState.mode === "library"
+          ? "Играет библиотека"
+          : settings.globalReplacementsEnabled
+            ? "Автозамена вкл."
+            : "Автозамена выкл.";
+    titleGroup.appendChild(badge);
+    header.appendChild(titleGroup);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "sl-btn sl-btn-sm";
+    closeBtn.type = "button";
+    closeBtn.textContent = "Закрыть";
+    closeBtn.setAttribute("aria-label", "Закрыть окно SpotifyLiberty");
+    closeBtn.onclick = () => this.close();
+    header.appendChild(closeBtn);
+    modal.appendChild(header);
+
+    // Tabs
+    const tabs = document.createElement("div");
+    tabs.className = "sl-tabs";
+    tabs.setAttribute("role", "tablist");
+    const tabDefs: Array<{ id: PanelTab; label: string }> = [
+      { id: "replacements", label: `Замены (${this.store.getReplacements().length})` },
+      { id: "library", label: `Личная библиотека (${this.store.getLibraryTracks().length})` },
+      { id: "import_export", label: "Импорт / Экспорт" },
+      { id: "settings", label: "Настройки" },
+    ];
+
+    for (const t of tabDefs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sl-tab";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(this.activeTab === t.id));
+      btn.textContent = t.label;
+      btn.onclick = () => {
+        this.activeTab = t.id;
+        this.draft = null;
+        this.statusMessage = null;
+        this.render();
+      };
+      tabs.appendChild(btn);
+    }
+    modal.appendChild(tabs);
+
+    // Body
+    const body = document.createElement("div");
+    body.className = "sl-body";
+    body.setAttribute("role", "tabpanel");
+
+    if (engState.error) {
+      const errBox = document.createElement("div");
+      errBox.className = "sl-error-box";
+      errBox.style.display = "flex";
+      errBox.style.justifyContent = "space-between";
+      errBox.style.alignItems = "center";
+      errBox.style.gap = "8px";
+      const span = document.createElement("span");
+      span.textContent = `Ошибка воспроизведения: ${engState.error}`;
+      errBox.appendChild(span);
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "sl-btn sl-btn-sm";
+      dismiss.textContent = "Скрыть";
+      dismiss.onclick = () => this.engine.clearError();
+      errBox.appendChild(dismiss);
+      body.appendChild(errBox);
+    }
+
+    if (this.batchProgress) {
+      const progBox = document.createElement("div");
+      progBox.className = "sl-ok-box";
+      progBox.style.display = "flex";
+      progBox.style.justifyContent = "space-between";
+      progBox.style.alignItems = "center";
+      progBox.style.gap = "8px";
+      const sp = document.createElement("span");
+      sp.textContent = `Перепроверка Spotify ID: ${this.batchProgress}`;
+      progBox.appendChild(sp);
+      const cancelBatch = document.createElement("button");
+      cancelBatch.type = "button";
+      cancelBatch.className = "sl-btn sl-btn-danger sl-btn-sm";
+      cancelBatch.textContent = "Отменить";
+      cancelBatch.onclick = () => this.batchAbort?.abort();
+      progBox.appendChild(cancelBatch);
+      body.appendChild(progBox);
+    } else if (this.statusMessage) {
+      const box = document.createElement("div");
+      box.className = this.statusMessage.ok ? "sl-ok-box" : "sl-error-box";
+      box.textContent = this.statusMessage.text;
+      body.appendChild(box);
+    }
+
+    if (this.draft) {
+      body.appendChild(this.renderForm(this.draft));
+    } else if (this.activeTab === "replacements") {
+      this.renderReplacementsTab(body);
+    } else if (this.activeTab === "library") {
+      this.renderLibraryTab(body);
+    } else if (this.activeTab === "import_export") {
+      this.renderImportExportTab(body);
+    } else {
+      this.renderSettingsTab(body);
+    }
+
+    modal.appendChild(body);
+    this.overlay.innerHTML = "";
+    this.overlay.appendChild(modal);
+
+    if (prevFocusId) {
+      const el = this.overlay.querySelector<HTMLElement>(`[data-sl-focus="${prevFocusId}"]`);
+      el?.focus();
+    }
+  }
+
+  private renderReplacementsTab(body: HTMLElement): void {
+    const settings = this.store.getSettings();
+    const engState = this.engine.getState();
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "sl-toolbar";
+
+    const globalSwitch = document.createElement("label");
+    globalSwitch.className = "sl-switch-label";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = settings.globalReplacementsEnabled;
+    cb.onchange = () => {
+      this.store.updateSettings({ globalReplacementsEnabled: cb.checked });
+    };
+    globalSwitch.appendChild(cb);
+    globalSwitch.appendChild(document.createTextNode("Автозамена"));
+    toolbar.appendChild(globalSwitch);
+
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "sl-input sl-input-grow";
+    search.placeholder = "Поиск по названию, исполнителю, Spotify или Яндекс ID…";
+    search.value = this.searchQuery;
+    search.setAttribute("data-sl-focus", "search-replacements");
+    search.oninput = () => {
+      this.searchQuery = search.value;
+      this.render();
+    };
+    toolbar.appendChild(search);
+
+    const recheckAllBtn = document.createElement("button");
+    recheckAllBtn.type = "button";
+    recheckAllBtn.className = "sl-btn";
+    recheckAllBtn.disabled = this.busy;
+    recheckAllBtn.textContent = "Перепроверить Spotify ID (вся база)";
+    recheckAllBtn.onclick = () => {
+      void this.recheckAllRecords();
+    };
+    toolbar.appendChild(recheckAllBtn);
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "sl-btn sl-btn-primary";
+    addBtn.textContent = "+ Добавить";
+    addBtn.onclick = () => {
+      this.draft = makeEmptyDraft(false);
+      this.statusMessage = null;
+      this.render();
+    };
+    toolbar.appendChild(addBtn);
+
+    const snap = readSpicetifyTrackSnapshot();
+    if (snap?.uri && parseSpotifyTrackInput(snap.uri)) {
+      const addCurBtn = document.createElement("button");
+      addCurBtn.type = "button";
+      addCurBtn.className = "sl-btn";
+      addCurBtn.textContent = "+ Текущий трек";
+      addCurBtn.onclick = () => {
+        const d = makeEmptyDraft(false, snap.uri!);
+        d.title = snap.title;
+        d.artist = snap.artist;
+        this.draft = d;
+        this.statusMessage = null;
+        this.render();
+      };
+      toolbar.appendChild(addCurBtn);
+    }
+
+    body.appendChild(toolbar);
+
+    // Suggestions for currently playing Spotify track
+    if (engState.suggestions.length > 0 && engState.currentSpotifyMeta?.spotifyTrackId) {
+      const card = document.createElement("div");
+      card.className = "sl-card";
+      const h = document.createElement("div");
+      h.style.fontSize = "13px";
+      h.style.fontWeight = "600";
+      h.textContent = `Кандидаты для текущего трека «${engState.currentSpotifyMeta.title}» (требуется подтверждение):`;
+      card.appendChild(h);
+
+      for (const cand of engState.suggestions) {
+        const row = document.createElement("div");
+        row.className = "sl-toolbar";
+        const info = document.createElement("span");
+        info.style.flex = "1";
+        info.style.fontSize = "12px";
+        info.textContent = `${cand.record.artist ? cand.record.artist + " — " : ""}${cand.record.title} (${cand.reason})`;
+        row.appendChild(info);
+
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "sl-btn sl-btn-primary sl-btn-sm";
+        confirmBtn.textContent = "Подтвердить привязку";
+        confirmBtn.onclick = () => {
+          this.store.bindSpotifyId(cand.record.id, engState.currentSpotifyMeta!.spotifyTrackId!, true);
+          this.statusMessage = {
+            ok: true,
+            text: `Запись «${cand.record.title}» привязана к Spotify ID ${engState.currentSpotifyMeta!.spotifyTrackId}.`,
+          };
+          const freshSnap = readSpicetifyTrackSnapshot();
+          if (freshSnap) void this.engine.onSpotifySongChange(freshSnap);
+          this.render();
+        };
+        row.appendChild(confirmBtn);
+        card.appendChild(row);
+      }
+      body.appendChild(card);
+    }
+
+    const q = this.searchQuery.trim().toLowerCase();
+    const list = this.store.getReplacements().filter((r) => {
+      if (!q) return true;
+      return (
+        r.title.toLowerCase().includes(q) ||
+        r.artist.toLowerCase().includes(q) ||
+        (r.spotifyTrackId && r.spotifyTrackId.toLowerCase().includes(q)) ||
+        (r.yandexTrackId && r.yandexTrackId.toLowerCase().includes(q))
+      );
+    });
+
+    if (list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sl-empty";
+      empty.textContent = q
+        ? "По запросу ничего не найдено."
+        : "Замен пока нет. Нажмите «+ Добавить» или импортируйте каталог YM Liberty / LibertyDB.";
+      body.appendChild(empty);
+      return;
+    }
+
+    const listEl = document.createElement("div");
+    listEl.className = "sl-track-list";
+    const visible = list.slice(0, 150);
+    for (const rec of visible) {
+      listEl.appendChild(this.renderTrackRow(rec, "replacements"));
+    }
+    body.appendChild(listEl);
+
+    if (list.length > visible.length) {
+      const hint = document.createElement("div");
+      hint.className = "sl-hint";
+      hint.textContent = `Показано ${visible.length} из ${list.length} записей. Используйте поиск для фильтрации.`;
+      body.appendChild(hint);
+    }
+  }
+
+  private renderLibraryTab(body: HTMLElement): void {
+    const toolbar = document.createElement("div");
+    toolbar.className = "sl-toolbar";
+
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "sl-input sl-input-grow";
+    search.placeholder = "Поиск по личной библиотеке…";
+    search.value = this.searchQuery;
+    search.setAttribute("data-sl-focus", "search-library");
+    search.oninput = () => {
+      this.searchQuery = search.value;
+      this.render();
+    };
+    toolbar.appendChild(search);
+
+    const sortSel = document.createElement("select");
+    sortSel.className = "sl-select";
+    sortSel.setAttribute("aria-label", "Сортировка библиотеки");
+    for (const [val, label] of [
+      ["newest", "Сначала новые"],
+      ["title", "По названию"],
+      ["artist", "По исполнителю"],
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      opt.selected = this.librarySort === val;
+      sortSel.appendChild(opt);
+    }
+    sortSel.onchange = () => {
+      this.librarySort = sortSel.value as LibrarySort;
+      this.render();
+    };
+    toolbar.appendChild(sortSel);
+
+    const addLocalBtn = document.createElement("button");
+    addLocalBtn.type = "button";
+    addLocalBtn.className = "sl-btn sl-btn-primary";
+    addLocalBtn.textContent = "+ Локальный файл";
+    addLocalBtn.onclick = async () => {
+      const picked = await pickLocalAudioFile(false);
+      if (!picked) return;
+      this.store.addTrack({
+        spotifyTrackId: null,
+        yandexTrackId: null,
+        title: picked.title,
+        artist: picked.artist,
+        version: "",
+        coverUrl: picked.coverDataUrl,
+        durationMs: null,
+        sourceType: picked.sourceType,
+        audioUrl: null,
+        mediaKey: picked.mediaKey,
+        fileName: picked.fileName,
+        mimeType: picked.mimeType,
+        inLibrary: true,
+        replacementEnabled: false,
+        origin: "manual",
+        originUrl: null,
+      });
+      this.statusMessage = { ok: true, text: `Трек «${picked.title}» добавлен в личную библиотеку.` };
+      this.render();
+    };
+    toolbar.appendChild(addLocalBtn);
+
+    const addUrlBtn = document.createElement("button");
+    addUrlBtn.type = "button";
+    addUrlBtn.className = "sl-btn";
+    addUrlBtn.textContent = "+ По HTTPS URL";
+    addUrlBtn.onclick = () => {
+      const d = makeEmptyDraft(true);
+      d.sourceType = "https_url";
+      this.draft = d;
+      this.statusMessage = null;
+      this.render();
+    };
+    toolbar.appendChild(addUrlBtn);
+
+    const q = this.searchQuery.trim().toLowerCase();
+    let list = this.store.getLibraryTracks().filter((r) => {
+      if (!q) return true;
+      return r.title.toLowerCase().includes(q) || r.artist.toLowerCase().includes(q);
+    });
+
+    if (this.librarySort === "title") {
+      list = [...list].sort((a, b) => a.title.localeCompare(b.title, "ru"));
+    } else if (this.librarySort === "artist") {
+      list = [...list].sort((a, b) => a.artist.localeCompare(b.artist, "ru") || a.title.localeCompare(b.title, "ru"));
+    }
+
+    if (list.length > 0) {
+      const playAllBtn = document.createElement("button");
+      playAllBtn.type = "button";
+      playAllBtn.className = "sl-btn";
+      playAllBtn.textContent = "▶ Играть все";
+      playAllBtn.onclick = () => {
+        void this.engine.playLibraryTracks(list, 0);
+      };
+      toolbar.appendChild(playAllBtn);
+    }
+
+    body.appendChild(toolbar);
+
+    if (list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sl-empty";
+      empty.textContent = q
+        ? "В библиотеке ничего не найдено."
+        : "Личная библиотека пуста. Добавьте локальный аудиофайл (MP3, FLAC, WAV, OGG) или прямую HTTPS-ссылку.";
+      body.appendChild(empty);
+      return;
+    }
+
+    const listEl = document.createElement("div");
+    listEl.className = "sl-track-list";
+    for (let i = 0; i < list.length; i++) {
+      listEl.appendChild(this.renderTrackRow(list[i], "library", list, i));
+    }
+    body.appendChild(listEl);
+  }
+
+  private renderTrackRow(
+    rec: LibertyTrackRecord,
+    context: "replacements" | "library",
+    libraryList?: LibertyTrackRecord[],
+    libraryIndex?: number
+  ): HTMLElement {
+    const wrapper = document.createElement("div");
+    wrapper.style.display = "flex";
+    wrapper.style.flexDirection = "column";
+    wrapper.style.gap = "6px";
+
+    const engState = this.engine.getState();
+    const isActive = engState.activeRecord?.id === rec.id && engState.mode !== "idle";
+
+    const row = document.createElement("div");
+    row.className = isActive ? "sl-track-row sl-active-row" : "sl-track-row";
+
+    const cover = document.createElement("div");
+    cover.className = "sl-cover";
+    if (rec.coverUrl) {
+      const img = document.createElement("img");
+      img.src = rec.coverUrl;
+      img.alt = "";
+      cover.appendChild(img);
+    } else {
+      cover.textContent = "♪";
+    }
+    row.appendChild(cover);
+
+    const info = document.createElement("div");
+    info.className = "sl-track-info";
+
+    const title = document.createElement("div");
+    title.className = "sl-track-title";
+    title.textContent = rec.title + (rec.version ? ` (${rec.version})` : "");
+    info.appendChild(title);
+
+    const sub = document.createElement("div");
+    sub.className = "sl-track-sub";
+    sub.textContent =
+      rec.artist || (rec.yandexTrackId ? `Яндекс ID: ${rec.yandexTrackId}` : "Исполнитель не указан");
+    info.appendChild(sub);
+
+    const meta = document.createElement("div");
+    meta.className = "sl-track-meta";
+
+    const srcBadge = document.createElement("span");
+    srcBadge.className = "sl-badge sl-badge-muted";
+    srcBadge.textContent =
+      rec.sourceType === "https_url"
+        ? "HTTPS"
+        : rec.sourceType === "local_handle"
+          ? `Файл: ${rec.fileName || "диск"}`
+          : `Копия: ${rec.fileName || "база"}`;
+    meta.appendChild(srcBadge);
+
+    if (context === "replacements" || rec.spotifyTrackId) {
+      const st = statusLabel(rec.spotifyMatchStatus);
+      const stBadge = document.createElement("span");
+      stBadge.className = st.cls;
+      stBadge.textContent = st.text;
+      if (rec.spotifyMatchReason) stBadge.title = rec.spotifyMatchReason;
+      meta.appendChild(stBadge);
+    }
+
+    if (rec.spotifyTrackId) {
+      const spBadge = document.createElement("span");
+      spBadge.className = rec.replacementEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
+      spBadge.textContent = `Spotify: ${rec.spotifyTrackId.slice(0, 8)}…`;
+      spBadge.title = rec.spotifyUri || rec.spotifyTrackId;
+      meta.appendChild(spBadge);
+    }
+
+    if (rec.yandexTrackId) {
+      const ymBadge = document.createElement("span");
+      ymBadge.className = "sl-badge sl-badge-muted";
+      ymBadge.textContent = `YM: ${rec.yandexTrackId}`;
+      meta.appendChild(ymBadge);
+    }
+
+    info.appendChild(meta);
+
+    if (rec.spotifyMatchReason && rec.spotifyMatchStatus !== "verified" && context === "replacements") {
+      const reasonEl = document.createElement("div");
+      reasonEl.className = "sl-hint";
+      reasonEl.textContent = rec.spotifyMatchReason;
+      info.appendChild(reasonEl);
+    }
+
+    row.appendChild(info);
+
+    const actions = document.createElement("div");
+    actions.className = "sl-track-actions";
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = isActive && engState.isPlaying ? "sl-btn sl-btn-primary sl-btn-sm" : "sl-btn sl-btn-sm";
+    playBtn.textContent = isActive && engState.isPlaying ? "⏸" : "▶";
+    playBtn.setAttribute("aria-label", `Воспроизвести ${rec.title}`);
+    playBtn.onclick = () => {
+      if (isActive) {
+        this.engine.togglePlay();
+      } else if (context === "library" && libraryList && typeof libraryIndex === "number") {
+        void this.engine.playLibraryTracks(libraryList, libraryIndex);
+      } else {
+        void this.engine.playLibraryTracks([rec], 0);
+      }
+    };
+    actions.appendChild(playBtn);
+
+    if (rec.spotifyTrackId) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = rec.replacementEnabled ? "sl-btn sl-btn-primary sl-btn-sm" : "sl-btn sl-btn-sm";
+      toggleBtn.textContent = rec.replacementEnabled ? "Вкл" : "Выкл";
+      toggleBtn.onclick = () => {
+        this.store.updateTrack(rec.id, { replacementEnabled: !rec.replacementEnabled });
+      };
+      actions.appendChild(toggleBtn);
+    }
+
+    if (context === "replacements") {
+      const recheckBtn = document.createElement("button");
+      recheckBtn.type = "button";
+      recheckBtn.className = "sl-btn sl-btn-sm";
+      recheckBtn.disabled = this.busy;
+      recheckBtn.textContent = "Перепроверить Spotify ID";
+      recheckBtn.onclick = () => {
+        void this.recheckRecord(rec.id);
+      };
+      actions.appendChild(recheckBtn);
+    } else if (!rec.spotifyTrackId) {
+      const bindBtn = document.createElement("button");
+      bindBtn.type = "button";
+      bindBtn.className = "sl-btn sl-btn-sm";
+      bindBtn.textContent = "Назначить заменой";
+      bindBtn.onclick = () => {
+        const d = recordToDraft(rec);
+        const snap = readSpicetifyTrackSnapshot();
+        if (snap?.uri && parseSpotifyTrackInput(snap.uri)) {
+          d.spotifyInput = snap.uri;
+          d.replacementEnabled = true;
+        }
+        this.draft = d;
+        this.statusMessage = null;
+        this.render();
+      };
+      actions.appendChild(bindBtn);
+    }
+
+    const checkBtn = document.createElement("button");
+    checkBtn.type = "button";
+    checkBtn.className = "sl-btn sl-btn-sm";
+    checkBtn.textContent = "Источник";
+    checkBtn.onclick = async () => {
+      checkBtn.disabled = true;
+      checkBtn.textContent = "…";
+      const res = await checkRecordSource(rec);
+      this.statusMessage = { ok: res.ok, text: `${rec.title}: ${res.message}` };
+      this.render();
+    };
+    actions.appendChild(checkBtn);
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "sl-btn sl-btn-sm";
+    editBtn.textContent = "Изм.";
+    editBtn.onclick = () => {
+      this.draft = recordToDraft(rec);
+      this.statusMessage = null;
+      this.render();
+    };
+    actions.appendChild(editBtn);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "sl-btn sl-btn-danger sl-btn-sm";
+    delBtn.textContent = "Удалить";
+    delBtn.onclick = async () => {
+      if (isActive) this.engine.stopToIdle();
+      await this.store.deleteTrack(rec.id);
+      this.statusMessage = {
+        ok: true,
+        text: `Запись «${rec.title}» удалена из LibertyDB (исходный файл на диске сохранён).`,
+      };
+      this.render();
+    };
+    actions.appendChild(delBtn);
+
+    row.appendChild(actions);
+    wrapper.appendChild(row);
+
+    // Inline manual confirmation list for ambiguous or mismatched Spotify candidates
+    if (
+      context === "replacements" &&
+      (rec.spotifyMatchStatus === "ambiguous" || rec.spotifyMatchStatus === "mismatch") &&
+      rec.spotifyMatchCandidates.length > 0
+    ) {
+      const candCard = document.createElement("div");
+      candCard.className = "sl-card";
+      candCard.style.marginLeft = "20px";
+      const hdr = document.createElement("div");
+      hdr.className = "sl-hint";
+      hdr.textContent = "Кандидаты в Spotify — выберите подходящий трек для подтверждения:";
+      candCard.appendChild(hdr);
+
+      for (const c of rec.spotifyMatchCandidates.slice(0, 4)) {
+        const cRow = document.createElement("div");
+        cRow.className = "sl-toolbar";
+        const cText = document.createElement("span");
+        cText.style.flex = "1";
+        cText.style.fontSize = "12px";
+        const expTag = c.track.explicit === true ? " [E]" : c.track.explicit === false ? " [Clean]" : "";
+        cText.textContent = `${c.track.artists.join(", ")} — ${c.track.title}${expTag} (${formatDurationMs(c.track.durationMs)}) • ${Math.round(c.score * 100)}% • ${c.reason}`;
+        cRow.appendChild(cText);
+
+        const pickBtn = document.createElement("button");
+        pickBtn.type = "button";
+        pickBtn.className = "sl-btn sl-btn-primary sl-btn-sm";
+        pickBtn.textContent = "Подтвердить";
+        pickBtn.onclick = () => {
+          this.store.bindSpotifyId(rec.id, c.track.id, true, c.track);
+          this.statusMessage = {
+            ok: true,
+            text: `Подтверждён Spotify ID ${c.track.id} (${c.track.artists.join(", ")} — ${c.track.title}).`,
+          };
+          const freshSnap = readSpicetifyTrackSnapshot();
+          if (freshSnap && !freshSnap.isPaused) void this.engine.onSpotifySongChange(freshSnap);
+          this.render();
+        };
+        cRow.appendChild(pickBtn);
+        candCard.appendChild(cRow);
+      }
+
+      wrapper.appendChild(candCard);
+    }
+
+    return wrapper;
+  }
+
+  private renderForm(draft: FormDraft): HTMLElement {
+    const card = document.createElement("div");
+    card.className = "sl-card";
+
+    const heading = document.createElement("div");
+    heading.style.display = "flex";
+    heading.style.justifyContent = "space-between";
+    heading.style.alignItems = "center";
+    const h3 = document.createElement("strong");
+    h3.textContent = draft.editingId ? "Редактирование записи LibertyDB" : "Новая запись LibertyDB";
+    heading.appendChild(h3);
+
+    const cancelTop = document.createElement("button");
+    cancelTop.type = "button";
+    cancelTop.className = "sl-btn sl-btn-sm";
+    cancelTop.textContent = "Назад";
+    cancelTop.onclick = () => {
+      this.draft = null;
+      this.statusMessage = null;
+      this.render();
+    };
+    heading.appendChild(cancelTop);
+    card.appendChild(heading);
+
+    const grid = document.createElement("div");
+    grid.className = "sl-form-grid";
+
+    const spField = document.createElement("div");
+    spField.className = "sl-field";
+    const spLabel = document.createElement("label");
+    spLabel.className = "sl-label";
+    spLabel.textContent = "Spotify Track ID / URI / ссылка";
+    spField.appendChild(spLabel);
+
+    const spRow = document.createElement("div");
+    spRow.className = "sl-toolbar";
+    const spInput = document.createElement("input");
+    spInput.className = "sl-input sl-input-grow";
+    spInput.placeholder = "spotify:track:... или https://open.spotify.com/track/...";
+    spInput.value = draft.spotifyInput;
+    spInput.oninput = () => {
+      draft.spotifyInput = spInput.value;
+      if (parseSpotifyTrackInput(spInput.value)) {
+        draft.replacementEnabled = true;
+      }
+    };
+    spRow.appendChild(spInput);
+
+    const useCurBtn = document.createElement("button");
+    useCurBtn.type = "button";
+    useCurBtn.className = "sl-btn sl-btn-sm";
+    useCurBtn.textContent = "Текущий";
+    useCurBtn.onclick = () => {
+      const snap = readSpicetifyTrackSnapshot();
+      if (!snap?.uri || !parseSpotifyTrackInput(snap.uri)) {
+        this.statusMessage = { ok: false, text: "Сейчас в Spotify не выбран обычный трек." };
+        this.render();
+        return;
+      }
+      draft.spotifyInput = snap.uri;
+      if (!draft.title) draft.title = snap.title;
+      if (!draft.artist) draft.artist = snap.artist;
+      draft.replacementEnabled = true;
+      this.render();
+    };
+    spRow.appendChild(useCurBtn);
+    spField.appendChild(spRow);
+    grid.appendChild(spField);
+
+    grid.appendChild(this.makeTextField("Название *", draft.title, "Название песни", (v) => (draft.title = v)));
+    grid.appendChild(this.makeTextField("Исполнитель", draft.artist, "Имя исполнителя", (v) => (draft.artist = v)));
+    grid.appendChild(this.makeTextField("Альбом", draft.album, "Необязательно", (v) => (draft.album = v)));
+    grid.appendChild(
+      this.makeTextField("Версия записи", draft.version, "Оригинал, Remix, Live, Remaster…", (v) => (draft.version = v))
+    );
+    grid.appendChild(this.makeTextField("ISRC", draft.isrc, "Необязательно", (v) => (draft.isrc = v)));
+    grid.appendChild(this.makeTextField("Обложка (HTTPS URL)", draft.coverUrl, "https://…", (v) => (draft.coverUrl = v)));
+    grid.appendChild(
+      this.makeTextField("Яндекс Track ID (отдельное поле)", draft.yandexTrackId, "Например: 48591491", (v) => {
+        draft.yandexTrackId = v;
+      })
+    );
+
+    card.appendChild(grid);
+
+    const srcCard = document.createElement("div");
+    srcCard.className = "sl-field";
+    const srcLabel = document.createElement("span");
+    srcLabel.className = "sl-label";
+    srcLabel.textContent = "Источник аудио";
+    srcCard.appendChild(srcLabel);
+
+    const srcRow = document.createElement("div");
+    srcRow.className = "sl-toolbar";
+
+    const modeSelect = document.createElement("select");
+    modeSelect.className = "sl-select";
+    modeSelect.setAttribute("aria-label", "Тип источника аудио");
+    for (const [val, label] of [
+      ["local_handle", "Локальный файл (ссылка на диск)"],
+      ["local_blob", "Локальный файл (копия в базе)"],
+      ["https_url", "Прямой HTTPS URL"],
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      opt.selected = draft.sourceType === val;
+      modeSelect.appendChild(opt);
+    }
+    modeSelect.onchange = () => {
+      draft.sourceType = modeSelect.value as AudioSourceType;
+      this.render();
+    };
+    srcRow.appendChild(modeSelect);
+
+    if (draft.sourceType === "https_url") {
+      const urlInput = document.createElement("input");
+      urlInput.className = "sl-input sl-input-grow";
+      urlInput.placeholder = "https://example.com/track.mp3";
+      urlInput.value = draft.audioUrl;
+      urlInput.oninput = () => {
+        draft.audioUrl = urlInput.value;
+      };
+      srcRow.appendChild(urlInput);
+    } else {
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = "sl-btn";
+      pickBtn.textContent = draft.fileName ? `Файл: ${draft.fileName} (выбрать другой)` : "Выбрать аудиофайл…";
+      pickBtn.onclick = async () => {
+        const picked = await pickLocalAudioFile(draft.sourceType === "local_blob");
+        if (!picked) return;
+        draft.sourceType = picked.sourceType;
+        draft.mediaKey = picked.mediaKey;
+        draft.fileName = picked.fileName;
+        draft.mimeType = picked.mimeType;
+        if (!draft.title) draft.title = picked.title;
+        if (!draft.artist) draft.artist = picked.artist;
+        if (!draft.coverUrl && picked.coverDataUrl) draft.coverUrl = picked.coverDataUrl;
+        this.render();
+      };
+      srcRow.appendChild(pickBtn);
+    }
+
+    srcCard.appendChild(srcRow);
+    card.appendChild(srcCard);
+
+    const flags = document.createElement("div");
+    flags.className = "sl-toolbar";
+
+    const libLabel = document.createElement("label");
+    libLabel.className = "sl-switch-label";
+    const libCb = document.createElement("input");
+    libCb.type = "checkbox";
+    libCb.checked = draft.inLibrary;
+    libCb.onchange = () => (draft.inLibrary = libCb.checked);
+    libLabel.appendChild(libCb);
+    libLabel.appendChild(document.createTextNode("Показывать в «Личной библиотеке»"));
+    flags.appendChild(libLabel);
+
+    const repLabel = document.createElement("label");
+    repLabel.className = "sl-switch-label";
+    const repCb = document.createElement("input");
+    repCb.type = "checkbox";
+    repCb.checked = draft.replacementEnabled;
+    repCb.onchange = () => (draft.replacementEnabled = repCb.checked);
+    repLabel.appendChild(repCb);
+    repLabel.appendChild(document.createTextNode("Включить автозамену для трека Spotify"));
+    flags.appendChild(repLabel);
+    card.appendChild(flags);
+
+    const footer = document.createElement("div");
+    footer.className = "sl-toolbar";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "sl-btn sl-btn-primary";
+    saveBtn.textContent = "Сохранить";
+    saveBtn.onclick = () => this.saveDraft(draft);
+    footer.appendChild(saveBtn);
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "sl-btn";
+    cancelBtn.textContent = "Отмена";
+    cancelBtn.onclick = () => {
+      this.draft = null;
+      this.statusMessage = null;
+      this.render();
+    };
+    footer.appendChild(cancelBtn);
+
+    card.appendChild(footer);
+    return card;
+  }
+
+  private makeTextField(label: string, value: string, placeholder: string, onChange: (v: string) => void): HTMLElement {
+    const field = document.createElement("div");
+    field.className = "sl-field";
+    const lbl = document.createElement("label");
+    lbl.className = "sl-label";
+    lbl.textContent = label;
+    const input = document.createElement("input");
+    input.className = "sl-input";
+    input.value = value;
+    input.placeholder = placeholder;
+    input.oninput = () => onChange(input.value);
+    field.appendChild(lbl);
+    field.appendChild(input);
+    return field;
+  }
+
+  private saveDraft(draft: FormDraft): void {
+    const title = draft.title.trim();
+    if (!title) {
+      this.statusMessage = { ok: false, text: "Укажите название песни." };
+      this.render();
+      return;
+    }
+
+    let spotifyTrackId: string | null = null;
+    if (draft.spotifyInput.trim()) {
+      if (isYandexTrackId(draft.spotifyInput.trim())) {
+        this.statusMessage = {
+          ok: false,
+          text: "Числовой ID похож на ID Яндекс Музыки. В поле Spotify нужно указывать 22-символьный Spotify Track ID, URI или ссылку open.spotify.com/track/…",
+        };
+        this.render();
+        return;
+      }
+      const parsed = parseSpotifyTrackInput(draft.spotifyInput);
+      if (!parsed) {
+        this.statusMessage = {
+          ok: false,
+          text: "Некорректный Spotify URI, ID или ссылка на трек.",
+        };
+        this.render();
+        return;
+      }
+      spotifyTrackId = parsed.id;
+    }
+
+    let audioUrl: string | null = null;
+    if (draft.sourceType === "https_url") {
+      const check = validateHttpsAudioUrl(draft.audioUrl);
+      if (!check.valid || !check.normalized) {
+        this.statusMessage = { ok: false, text: check.error || "Некорректная HTTPS-ссылка." };
+        this.render();
+        return;
+      }
+      audioUrl = check.normalized;
+    } else if (!draft.mediaKey) {
+      this.statusMessage = { ok: false, text: "Выберите локальный аудиофайл." };
+      this.render();
+      return;
+    }
+
+    const coverCheck = validateCoverUrl(draft.coverUrl);
+    if (!coverCheck.valid) {
+      this.statusMessage = { ok: false, text: coverCheck.error || "Некорректная ссылка на обложку." };
+      this.render();
+      return;
+    }
+
+    const payload = {
+      spotifyTrackId,
+      yandexTrackId: draft.yandexTrackId.trim() || null,
+      spotifyMatchStatus: spotifyTrackId ? ("unverified" as const) : ("unverified" as const),
+      spotifyMatchManuallyConfirmed: Boolean(spotifyTrackId),
+      title,
+      artist: draft.artist.trim(),
+      album: draft.album.trim() || null,
+      version: draft.version.trim(),
+      isrc: draft.isrc.trim() || null,
+      coverUrl: coverCheck.normalized,
+      durationMs: null,
+      sourceType: draft.sourceType,
+      audioUrl,
+      mediaKey: draft.sourceType === "https_url" ? null : draft.mediaKey,
+      fileName: draft.sourceType === "https_url" ? null : draft.fileName,
+      mimeType: draft.sourceType === "https_url" ? null : draft.mimeType,
+      inLibrary: draft.inLibrary || !spotifyTrackId,
+      replacementEnabled: Boolean(spotifyTrackId && draft.replacementEnabled),
+      origin: draft.origin,
+      originUrl: draft.originUrl || audioUrl,
+    };
+
+    let savedId: string;
+    if (draft.editingId) {
+      this.store.updateTrack(draft.editingId, payload);
+      savedId = draft.editingId;
+      this.statusMessage = { ok: true, text: `Запись «${title}» обновлена.` };
+    } else {
+      const created = this.store.addTrack(payload);
+      savedId = created.id;
+      this.statusMessage = { ok: true, text: `Запись «${title}» добавлена в LibertyDB.` };
+    }
+
+    this.draft = null;
+    this.render();
+
+    // If this record matches the currently playing Spotify track, activate replacement immediately
+    if (spotifyTrackId && payload.replacementEnabled) {
+      const snap = readSpicetifyTrackSnapshot();
+      if (snap && !snap.isPaused && parseSpotifyTrackInput(snap.uri)?.id === spotifyTrackId) {
+        void this.engine.onSpotifySongChange(snap);
+      }
+      // Also verify the Spotify ID metadata asynchronously
+      void this.recheckRecord(savedId);
+    }
+  }
+
+  private renderImportExportTab(body: HTMLElement): void {
+    const dbCard = document.createElement("div");
+    dbCard.className = "sl-card";
+    const dbTitle = document.createElement("strong");
+    dbTitle.textContent = "Резервная копия LibertyDB (версионированный JSON v2, автомиграция v1)";
+    dbCard.appendChild(dbTitle);
+
+    const dbRow = document.createElement("div");
+    dbRow.className = "sl-toolbar";
+
+    const exportBtn = document.createElement("button");
+    exportBtn.type = "button";
+    exportBtn.className = "sl-btn sl-btn-primary";
+    exportBtn.textContent = "Экспортировать LibertyDB (.json)";
+    exportBtn.onclick = () => {
+      const snapshot = this.store.exportSnapshot();
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `liberty-db-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.statusMessage = { ok: true, text: `Экспортировано записей: ${snapshot.tracks.length}.` };
+      this.render();
+    };
+    dbRow.appendChild(exportBtn);
+
+    const importBtn = document.createElement("button");
+    importBtn.type = "button";
+    importBtn.className = "sl-btn";
+    importBtn.textContent = "Импортировать LibertyDB (.json)";
+    importBtn.onclick = () =>
+      this.pickJsonFile((raw) => {
+        const summary = this.store.importSnapshot(raw);
+        const errPart = summary.errors.length ? ` Ошибки: ${summary.errors.slice(0, 3).join("; ")}` : "";
+        this.statusMessage = {
+          ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
+          text: `Импорт LibertyDB: добавлено ${summary.added}, обновлено ${summary.updated}, пропущено ${summary.skipped}, мигрировано ${summary.migrated}, ошибок ${summary.invalid}.${errPart}`,
+        };
+        this.render();
+      });
+    dbRow.appendChild(importBtn);
+    dbCard.appendChild(dbRow);
+    body.appendChild(dbCard);
+
+    const ymCard = document.createElement("div");
+    ymCard.className = "sl-card";
+    const ymTitle = document.createElement("strong");
+    ymTitle.textContent = "Импорт каталога YM Liberty (list.json)";
+    ymCard.appendChild(ymTitle);
+
+    const ymHint = document.createElement("div");
+    ymHint.className = "sl-hint";
+    ymHint.textContent =
+      "Импортирует Яндекс ID и ссылки без скачивания аудио. После импорта нажмите «Перепроверить Spotify ID (вся база)» на вкладке «Замены» для сопоставления со Spotify.";
+    ymCard.appendChild(ymHint);
+
+    ymCard.appendChild(
+      this.makeTextField(
+        "Фильтр Яндекс ID (через запятую, оставьте пустым для всего каталога)",
+        this.ymFilterInput,
+        "48591491, 48592076, 48592086, 63607783, 63607788, 83215345, 97345805",
+        (v) => (this.ymFilterInput = v)
+      )
+    );
+
+    const ymRow = document.createElement("div");
+    ymRow.className = "sl-toolbar";
+
+    const fetchYmBtn = document.createElement("button");
+    fetchYmBtn.type = "button";
+    fetchYmBtn.className = "sl-btn sl-btn-primary";
+    fetchYmBtn.disabled = this.busy;
+    fetchYmBtn.textContent = this.busy ? "Загрузка…" : "Загрузить из URL YM Liberty";
+    fetchYmBtn.onclick = async () => {
+      this.busy = true;
+      this.statusMessage = null;
+      this.render();
+      try {
+        const url = this.store.getSettings().ymLibertyDbUrl;
+        const resp = await fetch(`${url}?t=${Date.now()}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const raw = await resp.json();
+        const filterIds = this.ymFilterInput
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const summary = this.store.importYmLiberty(raw, {
+          filterIds: filterIds.length > 0 ? filterIds : undefined,
+          metadataHints: KNOWN_YM_SAMPLES,
+        });
+        this.statusMessage = {
+          ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
+          text: `YM Liberty импорт: добавлено ${summary.added}, обновлено ${summary.updated}, пропущено ${summary.skipped}, ошибок ${summary.invalid}. Перейдите на вкладку «Замены» и нажмите «Перепроверить Spotify ID».`,
+        };
+      } catch (err: unknown) {
+        this.statusMessage = {
+          ok: false,
+          text: `Не удалось загрузить базу YM Liberty: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      } finally {
+        this.busy = false;
+        this.render();
+      }
+    };
+    ymRow.appendChild(fetchYmBtn);
+
+    const sampleIdsBtn = document.createElement("button");
+    sampleIdsBtn.type = "button";
+    sampleIdsBtn.className = "sl-btn";
+    sampleIdsBtn.textContent = "Подставить тестовые ID (вкл. ЧП)";
+    sampleIdsBtn.onclick = () => {
+      this.ymFilterInput = "48591491, 48592076, 48592086, 63607783, 63607788, 83215345, 97345805";
+      this.render();
+    };
+    ymRow.appendChild(sampleIdsBtn);
+
+    const ymFileBtn = document.createElement("button");
+    ymFileBtn.type = "button";
+    ymFileBtn.className = "sl-btn";
+    ymFileBtn.textContent = "Из локального list.json";
+    ymFileBtn.onclick = () =>
+      this.pickJsonFile((raw) => {
+        const filterIds = this.ymFilterInput
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const summary = this.store.importYmLiberty(raw, {
+          filterIds: filterIds.length > 0 ? filterIds : undefined,
+          metadataHints: KNOWN_YM_SAMPLES,
+        });
+        this.statusMessage = {
+          ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
+          text: `YM Liberty (файл): добавлено ${summary.added}, обновлено ${summary.updated}, пропущено ${summary.skipped}, ошибок ${summary.invalid}.`,
+        };
+        this.render();
+      });
+    ymRow.appendChild(ymFileBtn);
+
+    ymCard.appendChild(ymRow);
+    body.appendChild(ymCard);
+  }
+
+  private pickJsonFile(onLoaded: (raw: unknown) => void): void {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "application/json,.json";
+    input.style.display = "none";
+    document.body.appendChild(input);
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      input.remove();
+      if (!file) return;
+      try {
+        const text = await file.text();
+        onLoaded(JSON.parse(text));
+      } catch {
+        this.statusMessage = { ok: false, text: "Не удалось разобрать JSON-файл." };
+        this.render();
+      }
+    };
+    input.click();
+  }
+
+  private renderSettingsTab(body: HTMLElement): void {
+    const settings = this.store.getSettings();
+    const card = document.createElement("div");
+    card.className = "sl-card";
+
+    const addToggle = (label: string, checked: boolean, onChange: (v: boolean) => void) => {
+      const lbl = document.createElement("label");
+      lbl.className = "sl-switch-label";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = checked;
+      cb.onchange = () => onChange(cb.checked);
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(label));
+      card.appendChild(lbl);
+    };
+
+    addToggle("Включить автоматическую замену треков", settings.globalReplacementsEnabled, (v) =>
+      this.store.updateSettings({ globalReplacementsEnabled: v })
+    );
+    addToggle("Восстанавливать штатный трек Spotify при ошибке источника", settings.fallbackToSpotifyOnError, (v) =>
+      this.store.updateSettings({ fallbackToSpotifyOnError: v })
+    );
+    addToggle("Показывать нижнюю панель активного воспроизведения SpotifyLiberty", settings.showActiveIndicator, (v) =>
+      this.store.updateSettings({ showActiveIndicator: v })
+    );
+
+    card.appendChild(
+      this.makeTextField("URL базы YM Liberty (list.json)", settings.ymLibertyDbUrl, "https://…", (v) => {
+        if (validateHttpsAudioUrl(v).valid) {
+          this.store.updateSettings({ ymLibertyDbUrl: v.trim() });
+        }
+      })
+    );
+    body.appendChild(card);
+
+    const infoCard = document.createElement("div");
+    infoCard.className = "sl-card";
+    infoCard.innerHTML = `
+      <strong>Проверка Spotify ID и воспроизведение</strong>
+      <div class="sl-hint">
+        • Поля <code>yandexTrackId</code> и <code>spotifyTrackId</code> хранятся раздельно. Замена срабатывает только по подтверждённому Spotify Track ID.<br/>
+        • Проверка учитывает название, исполнителей, версию (оригинал / ремикс / live / remaster / clean / explicit), длительность и ISRC.<br/>
+        • Неоднозначные совпадения не подтверждаются автоматически — для них показываются кандидаты с ручным выбором.<br/>
+        • Перемотка заменённого трека выполняется на панели SpotifyLiberty над нижней строкой плеера.
+      </div>
+    `;
+    body.appendChild(infoCard);
+  }
+}
