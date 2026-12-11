@@ -117,7 +117,6 @@ test("LibertyDbStore prioritizes user overrides and explicit disables over remot
   // 2. User adds custom local override -> takes priority over remote DB
   const custom = store.addTrack({
     spotifyTrackId: "5p2uCis4ErCQcVJbSXYnw9",
-    yandexTrackId: null,
     spotifyMatchStatus: "verified",
     spotifyMatchManuallyConfirmed: true,
     title: "ЧП (Мой FLAC)",

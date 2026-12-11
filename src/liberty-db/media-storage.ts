@@ -1,6 +1,11 @@
 import { parseAudioTagsFromBuffer, inferMetaFromFileName, type ParsedAudioTags } from "./audio-tags";
 import { validateHttpsAudioUrl } from "./parser";
-import type { AudioSourceType, LibertyTrackRecord } from "./types";
+import {
+  getAvailableSourcesForRecord,
+  selectAudioSourceVariant,
+  type SelectedAudioSource,
+} from "./quality";
+import type { AudioQualityPreference, AudioSourceType, LibertyTrackRecord } from "./types";
 
 const MEDIA_DB_NAME = "SpotifyLibertyMediaDB";
 const MEDIA_DB_VERSION = 1;
@@ -219,6 +224,7 @@ export async function deleteStoredMedia(mediaKey: string | null, sourceType: Aud
 export interface ResolvedPlaybackSource {
   url: string;
   fallbackUrls?: string[];
+  selectedQuality: SelectedAudioSource | null;
   revoke: () => void;
 }
 
@@ -240,21 +246,28 @@ export function buildMirrorFallbackUrls(url: string): string[] {
 }
 
 /**
- * Resolves a LibertyTrackRecord into a playable URL for HTMLAudioElement.
- * Throws a descriptive Russian error if the file was moved/deleted, permission was denied, or URL is invalid.
+ * Resolves a LibertyTrackRecord into a playable URL for HTMLAudioElement,
+ * choosing the best matching source variant according to qualityPreference.
  */
 export async function resolveRecordToAudioUrl(
   record: LibertyTrackRecord,
-  allowPermissionPrompt = false
+  allowPermissionPrompt = false,
+  qualityPreference: AudioQualityPreference = "auto"
 ): Promise<ResolvedPlaybackSource> {
+  const effectivePref = record.preferredQuality ?? qualityPreference;
+  const available = getAvailableSourcesForRecord(record);
+  const selectedQuality = selectAudioSourceVariant(available, effectivePref);
+
   if (record.sourceType === "https_url") {
-    const check = validateHttpsAudioUrl(record.audioUrl);
+    const chosenUrl = selectedQuality?.variant.url ?? record.audioUrl;
+    const check = validateHttpsAudioUrl(chosenUrl);
     if (!check.valid || !check.normalized) {
       throw new Error(check.error || "Некорректная HTTPS-ссылка на аудио.");
     }
     return {
       url: check.normalized,
       fallbackUrls: buildMirrorFallbackUrls(check.normalized),
+      selectedQuality,
       revoke: () => {},
     };
   }
@@ -311,6 +324,7 @@ export async function resolveRecordToAudioUrl(
     const blobUrl = URL.createObjectURL(file);
     return {
       url: blobUrl,
+      selectedQuality,
       revoke: () => URL.revokeObjectURL(blobUrl),
     };
   }
@@ -323,6 +337,7 @@ export async function resolveRecordToAudioUrl(
   const blobUrl = URL.createObjectURL(entry.blob);
   return {
     url: blobUrl,
+    selectedQuality,
     revoke: () => URL.revokeObjectURL(blobUrl),
   };
 }

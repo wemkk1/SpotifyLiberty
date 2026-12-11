@@ -9,7 +9,6 @@ function makeRecord(overrides: Partial<LibertyTrackRecord>): LibertyTrackRecord 
     id: "rec_1",
     spotifyTrackId: null,
     spotifyUri: null,
-    yandexTrackId: null,
     spotifyMatchStatus: "verified",
     spotifyMatchReason: null,
     spotifyMatchCheckedAt: null,
@@ -26,6 +25,9 @@ function makeRecord(overrides: Partial<LibertyTrackRecord>): LibertyTrackRecord 
     spotifyMeta: null,
     sourceType: "https_url",
     audioUrl: "https://example.com/audio.mp3",
+    sources: [],
+    preferredQuality: null,
+    lyrics: null,
     mediaKey: null,
     fileName: null,
     mimeType: null,
@@ -73,10 +75,10 @@ test("validateHttpsAudioUrl accepts only HTTPS", () => {
   assert.equal(validateHttpsAudioUrl("javascript:alert(1)").valid, false);
 });
 
-test("findExplicitReplacement matches only verified/non-mismatch spotifyTrackId and ignores yandexTrackId", () => {
+test("findExplicitReplacement matches only verified/non-mismatch spotifyTrackId and rejects numeric IDs", () => {
   const id = "4cOdK2wGLETKBW3PvgPWqT";
   const records = [
-    makeRecord({ id: "ym_only", spotifyTrackId: null, yandexTrackId: "48591491", replacementEnabled: true }),
+    makeRecord({ id: "unmapped", spotifyTrackId: null, replacementEnabled: true }),
     makeRecord({ id: "mismatched", spotifyTrackId: id, spotifyUri: `spotify:track:${id}`, spotifyMatchStatus: "mismatch", replacementEnabled: true }),
     makeRecord({ id: "disabled", spotifyTrackId: id, spotifyUri: `spotify:track:${id}`, replacementEnabled: false }),
     makeRecord({ id: "enabled", spotifyTrackId: id, spotifyUri: `spotify:track:${id}`, replacementEnabled: true }),

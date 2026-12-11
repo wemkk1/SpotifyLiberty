@@ -327,6 +327,127 @@
     return `lib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
+  // src/liberty-db/quality.ts
+  var TIER_RANK = {
+    low: 1,
+    standard: 2,
+    high: 3,
+    lossless: 4
+  };
+  var QUALITY_LABELS = {
+    auto: "\u0410\u0432\u0442\u043E (\u043B\u0443\u0447\u0448\u0435\u0435 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0435)",
+    lossless: "Lossless (FLAC / WAV)",
+    high: "\u0412\u044B\u0441\u043E\u043A\u043E\u0435 (320 kbps)",
+    standard: "\u0421\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u043E\u0435 (160\u2013256 kbps)",
+    low: "\u042D\u043A\u043E\u043D\u043E\u043C\u043D\u043E\u0435 (\u2264 128 kbps)"
+  };
+  function inferFormatFromUrl(url) {
+    try {
+      const pathname = new URL(url).pathname.toLowerCase();
+      if (pathname.endsWith(".flac")) return "FLAC";
+      if (pathname.endsWith(".wav")) return "WAV";
+      if (pathname.endsWith(".ogg") || pathname.endsWith(".opus")) return "OGG";
+      if (pathname.endsWith(".m4a") || pathname.endsWith(".aac")) return "M4A";
+      if (pathname.endsWith(".mp3")) return "MP3";
+    } catch {
+    }
+    return "AUDIO";
+  }
+  function inferTier(format, bitrateKbps) {
+    const f = format.toUpperCase();
+    if (f === "FLAC" || f === "WAV" || f === "ALAC") return "lossless";
+    if (bitrateKbps !== null) {
+      if (bitrateKbps >= 256) return "high";
+      if (bitrateKbps >= 160) return "standard";
+      return "low";
+    }
+    return "high";
+  }
+  function formatVariantLabel(v) {
+    const parts = [v.format.toUpperCase()];
+    if (v.bitrateKbps) parts.push(`${v.bitrateKbps} kbps`);
+    if (v.sampleRateHz) parts.push(`${(v.sampleRateHz / 1e3).toFixed(1).replace(/\.0$/, "")} kHz`);
+    if (!v.confirmed && !v.bitrateKbps) parts.push("\u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u044B");
+    return parts.join(" \u2022 ");
+  }
+  function getAvailableSourcesForRecord(record) {
+    if (record.sourceType !== "https_url") {
+      const ext = record.fileName?.split(".").pop()?.toUpperCase() || "LOCAL";
+      const tier = inferTier(ext, null);
+      return [
+        {
+          id: "local_primary",
+          url: "local://file",
+          format: ext,
+          bitrateKbps: null,
+          sampleRateHz: null,
+          qualityTier: tier,
+          confirmed: false,
+          label: `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B (${ext})`
+        }
+      ];
+    }
+    if (Array.isArray(record.sources) && record.sources.length > 0) {
+      return record.sources;
+    }
+    if (record.audioUrl) {
+      const format = inferFormatFromUrl(record.audioUrl);
+      const tier = inferTier(format, null);
+      return [
+        {
+          id: "primary",
+          url: record.audioUrl,
+          format,
+          bitrateKbps: null,
+          sampleRateHz: null,
+          qualityTier: tier,
+          confirmed: false,
+          label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false })
+        }
+      ];
+    }
+    return [];
+  }
+  function selectAudioSourceVariant(sources, preference) {
+    if (sources.length === 0) return null;
+    const sortedDesc = [...sources].sort((a, b) => {
+      const rDiff = TIER_RANK[b.qualityTier] - TIER_RANK[a.qualityTier];
+      if (rDiff !== 0) return rDiff;
+      return (b.bitrateKbps ?? 0) - (a.bitrateKbps ?? 0);
+    });
+    if (preference === "auto") {
+      const best = sortedDesc[0];
+      return {
+        variant: best,
+        requested: preference,
+        exactMatch: true,
+        reason: `\u0410\u0432\u0442\u043E\u0432\u044B\u0431\u043E\u0440: ${best.label}`,
+        availableCount: sources.length
+      };
+    }
+    const exact = sortedDesc.find((s) => s.qualityTier === preference);
+    if (exact) {
+      return {
+        variant: exact,
+        requested: preference,
+        exactMatch: true,
+        reason: `\u0412\u044B\u0431\u0440\u0430\u043D\u043E \u0437\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043D\u043E\u0435 \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u043E: ${exact.label}`,
+        availableCount: sources.length
+      };
+    }
+    const targetRank = TIER_RANK[preference];
+    const lower = sortedDesc.find((s) => TIER_RANK[s.qualityTier] < targetRank);
+    const chosen = lower ?? sortedDesc[sortedDesc.length - 1];
+    const reason = sources.length === 1 ? `\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \xAB${QUALITY_LABELS[preference]}\xBB, \u043D\u043E \u0443 \u0442\u0440\u0435\u043A\u0430 \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u043E\u0434\u0438\u043D \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A: ${chosen.label}` : `\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \xAB${QUALITY_LABELS[preference]}\xBB (\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E) \u2014 \u043F\u0440\u0438\u043C\u0435\u043D\u0451\u043D \u0431\u043B\u0438\u0436\u0430\u0439\u0448\u0438\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442: ${chosen.label}`;
+    return {
+      variant: chosen,
+      requested: preference,
+      exactMatch: false,
+      reason,
+      availableCount: sources.length
+    };
+  }
+
   // src/liberty-db/media-storage.ts
   var MEDIA_DB_NAME = "SpotifyLibertyMediaDB";
   var MEDIA_DB_VERSION = 1;
@@ -503,15 +624,20 @@
     }
     return [];
   }
-  async function resolveRecordToAudioUrl(record, allowPermissionPrompt = false) {
+  async function resolveRecordToAudioUrl(record, allowPermissionPrompt = false, qualityPreference = "auto") {
+    const effectivePref = record.preferredQuality ?? qualityPreference;
+    const available = getAvailableSourcesForRecord(record);
+    const selectedQuality = selectAudioSourceVariant(available, effectivePref);
     if (record.sourceType === "https_url") {
-      const check = validateHttpsAudioUrl(record.audioUrl);
+      const chosenUrl = selectedQuality?.variant.url ?? record.audioUrl;
+      const check = validateHttpsAudioUrl(chosenUrl);
       if (!check.valid || !check.normalized) {
         throw new Error(check.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F HTTPS-\u0441\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0430\u0443\u0434\u0438\u043E.");
       }
       return {
         url: check.normalized,
         fallbackUrls: buildMirrorFallbackUrls(check.normalized),
+        selectedQuality,
         revoke: () => {
         }
       };
@@ -560,6 +686,7 @@
       const blobUrl2 = URL.createObjectURL(file);
       return {
         url: blobUrl2,
+        selectedQuality,
         revoke: () => URL.revokeObjectURL(blobUrl2)
       };
     }
@@ -570,6 +697,7 @@
     const blobUrl = URL.createObjectURL(entry.blob);
     return {
       url: blobUrl,
+      selectedQuality,
       revoke: () => URL.revokeObjectURL(blobUrl)
     };
   }
@@ -625,16 +753,43 @@
   }
 
   // src/liberty-db/types.ts
-  var LIBERTY_DB_SCHEMA_VERSION = 2;
-  var DEFAULT_YM_LIBERTY_DB_URL = "https://raw.githubusercontent.com/gagayhhad-tech/ym-liberty-db/refs/heads/main/list.json";
+  var LIBERTY_DB_SCHEMA_VERSION = 3;
   var DEFAULT_REMOTE_LIBERTY_DB_URL = "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json";
+  var DEFAULT_APPEARANCE = {
+    fontPreset: "default",
+    customFontName: null,
+    customFontKey: null,
+    fontSizePx: 14,
+    fontWeight: 400,
+    themePreset: "spotify-default",
+    palette: {
+      bg: "#121212",
+      surface: "#181818",
+      text: "#ffffff",
+      subtext: "#b3b3b3",
+      accent: "#1db954"
+    },
+    snow: {
+      enabled: false,
+      intensity: 45,
+      speed: 1,
+      size: 3,
+      opacity: 0.55
+    },
+    smoothTransitions: true,
+    backdropBlur: true,
+    disableAllEffects: false
+  };
   var DEFAULT_SETTINGS = {
     globalReplacementsEnabled: true,
     fallbackToSpotifyOnError: true,
     showActiveIndicator: true,
     remoteLibertyDbUrl: DEFAULT_REMOTE_LIBERTY_DB_URL,
     autoRefreshRemoteDb: true,
-    ymLibertyDbUrl: DEFAULT_YM_LIBERTY_DB_URL
+    preferredAudioQuality: "auto",
+    enableSyncedLyrics: true,
+    lyricsOffsetMs: 0,
+    appearance: DEFAULT_APPEARANCE
   };
 
   // src/liberty-db/importer.ts
@@ -651,7 +806,6 @@
       id: t.id,
       spotifyTrackId: t.spotifyTrackId,
       spotifyUri: t.spotifyTrackId ? `spotify:track:${t.spotifyTrackId}` : null,
-      yandexTrackId: t.yandexTrackId,
       spotifyMatchStatus: t.spotifyMatchStatus,
       spotifyMatchReason: t.spotifyMatchReason,
       spotifyMatchCheckedAt: t.spotifyMatchCheckedAt,
@@ -668,6 +822,9 @@
       spotifyMeta: t.spotifyMeta ?? null,
       sourceType: t.sourceType,
       audioUrl: t.sourceType === "https_url" ? t.audioUrl : null,
+      sources: Array.isArray(t.sources) ? t.sources : [],
+      preferredQuality: t.preferredQuality ?? null,
+      lyrics: t.lyrics ?? null,
       mediaKey: t.sourceType === "https_url" ? null : t.mediaKey,
       fileName: t.fileName,
       mimeType: t.mimeType,
@@ -689,10 +846,60 @@
         showActiveIndicator: Boolean(settings.showActiveIndicator),
         remoteLibertyDbUrl: settings.remoteLibertyDbUrl || DEFAULT_SETTINGS.remoteLibertyDbUrl,
         autoRefreshRemoteDb: typeof settings.autoRefreshRemoteDb === "boolean" ? settings.autoRefreshRemoteDb : DEFAULT_SETTINGS.autoRefreshRemoteDb,
-        ymLibertyDbUrl: settings.ymLibertyDbUrl || DEFAULT_SETTINGS.ymLibertyDbUrl
+        preferredAudioQuality: settings.preferredAudioQuality || DEFAULT_SETTINGS.preferredAudioQuality,
+        enableSyncedLyrics: typeof settings.enableSyncedLyrics === "boolean" ? settings.enableSyncedLyrics : DEFAULT_SETTINGS.enableSyncedLyrics,
+        lyricsOffsetMs: Number.isFinite(settings.lyricsOffsetMs) ? settings.lyricsOffsetMs : 0,
+        appearance: {
+          ...DEFAULT_APPEARANCE,
+          ...settings.appearance || {},
+          palette: { ...DEFAULT_APPEARANCE.palette, ...settings.appearance?.palette || {} },
+          snow: { ...DEFAULT_APPEARANCE.snow, ...settings.appearance?.snow || {} }
+        }
       },
       tracks: sanitizedTracks
     };
+  }
+  function normalizeSources(rawSources, primaryUrl) {
+    const out = [];
+    if (Array.isArray(rawSources)) {
+      for (let i = 0; i < rawSources.length; i++) {
+        const s = rawSources[i];
+        if (!s || typeof s !== "object") continue;
+        const rec = s;
+        const check = validateHttpsAudioUrl(typeof rec.url === "string" ? rec.url : null);
+        if (!check.valid || !check.normalized) continue;
+        const format = typeof rec.format === "string" && rec.format.trim() ? rec.format.trim().toUpperCase() : inferFormatFromUrl(check.normalized);
+        const bitrateKbps = typeof rec.bitrateKbps === "number" && Number.isFinite(rec.bitrateKbps) ? rec.bitrateKbps : null;
+        const sampleRateHz = typeof rec.sampleRateHz === "number" && Number.isFinite(rec.sampleRateHz) ? rec.sampleRateHz : null;
+        const qualityTier = rec.qualityTier === "lossless" || rec.qualityTier === "high" || rec.qualityTier === "standard" || rec.qualityTier === "low" ? rec.qualityTier : inferTier(format, bitrateKbps);
+        const confirmed = Boolean(rec.confirmed);
+        out.push({
+          id: typeof rec.id === "string" && rec.id ? rec.id : `src_${i}`,
+          url: check.normalized,
+          format,
+          bitrateKbps,
+          sampleRateHz,
+          qualityTier,
+          confirmed,
+          label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : formatVariantLabel({ format, bitrateKbps, sampleRateHz, confirmed })
+        });
+      }
+    }
+    if (out.length === 0 && primaryUrl) {
+      const format = inferFormatFromUrl(primaryUrl);
+      const tier = inferTier(format, null);
+      out.push({
+        id: "primary",
+        url: primaryUrl,
+        format,
+        bitrateKbps: null,
+        sampleRateHz: null,
+        qualityTier: tier,
+        confirmed: false,
+        label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false })
+      });
+    }
+    return out;
   }
   function migrateRawTrackRecord(item, nowIso) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
@@ -711,23 +918,19 @@
       }
       normalizedUrl = urlCheck.normalized;
     }
-    let yandexTrackId = typeof r.yandexTrackId === "string" && r.yandexTrackId.trim() ? r.yandexTrackId.trim() : null;
-    const hadLegacyField = r.spotifyTrackId === void 0 && r.spotifyId !== void 0;
+    const hadLegacyFields = r.spotifyId !== void 0 || r.yandexTrackId !== void 0;
     const rawSpotify = typeof r.spotifyTrackId === "string" && r.spotifyTrackId.trim() ? r.spotifyTrackId.trim() : typeof r.spotifyId === "string" && r.spotifyId.trim() ? r.spotifyId.trim() : typeof r.spotifyUri === "string" && r.spotifyUri.trim() ? r.spotifyUri.trim() : null;
     let spotifyTrackId = null;
     let spotifyUri = null;
     let matchStatus = "unverified";
     let matchReason = typeof r.spotifyMatchReason === "string" ? r.spotifyMatchReason : null;
-    let migrated = hadLegacyField;
+    let migrated = hadLegacyFields;
     if (rawSpotify) {
-      if (isYandexTrackId(rawSpotify) || yandexTrackId && rawSpotify === yandexTrackId) {
-        if (!yandexTrackId && isYandexTrackId(rawSpotify)) {
-          yandexTrackId = rawSpotify;
-        }
+      if (isYandexTrackId(rawSpotify)) {
         spotifyTrackId = null;
         spotifyUri = null;
         matchStatus = "mismatch";
-        matchReason = "\u041F\u0440\u0438 \u043C\u0438\u0433\u0440\u0430\u0446\u0438\u0438 \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u042F\u043D\u0434\u0435\u043A\u0441 ID \u0432 \u043F\u043E\u043B\u0435 Spotify ID \u2014 \u043F\u0435\u0440\u0435\u043D\u0435\u0441\u0451\u043D \u0432 yandexTrackId, \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0441\u043E\u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0441\u043E Spotify.";
+        matchReason = "\u041F\u0440\u0438 \u043C\u0438\u0433\u0440\u0430\u0446\u0438\u0438 \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u0447\u0438\u0441\u043B\u043E\u0432\u043E\u0439 \u0441\u0442\u043E\u0440\u043E\u043D\u043D\u0438\u0439 ID \u0432 \u043F\u043E\u043B\u0435 Spotify \u2014 \u043F\u043E\u043B\u0435 \u043E\u0447\u0438\u0449\u0435\u043D\u043E, \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0441\u043E\u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0441\u043E Spotify Track ID.";
         migrated = true;
       } else {
         const parsed = parseSpotifyTrackInput(rawSpotify);
@@ -740,7 +943,7 @@
           matchStatus = r.spotifyMatchStatus;
         } else {
           matchStatus = "unverified";
-          matchReason = matchReason || "\u041C\u0438\u0433\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u0438\u0437 v1 \u2014 \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 Spotify ID.";
+          matchReason = matchReason || "\u041C\u0438\u0433\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u0438\u0437 \u0441\u0442\u0430\u0440\u043E\u0439 \u0441\u0445\u0435\u043C\u044B \u2014 \u0440\u0435\u043A\u043E\u043C\u0435\u043D\u0434\u0443\u0435\u0442\u0441\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 Spotify ID.";
           migrated = true;
         }
       }
@@ -753,14 +956,13 @@
       }
     }
     const coverCheck = validateCoverUrl(typeof r.coverUrl === "string" ? r.coverUrl : null);
-    const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : yandexTrackId ? `\u042F\u043D\u0434\u0435\u043A\u0441 ID ${yandexTrackId}` : "\u0411\u0435\u0437 \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044F";
+    const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : "\u0411\u0435\u0437 \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044F";
     const artist = typeof r.artist === "string" ? r.artist.trim() : "";
     const version = typeof r.version === "string" ? r.version.trim() : "";
     const record = {
       id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : generateRecordId(),
       spotifyTrackId,
       spotifyUri,
-      yandexTrackId,
       spotifyMatchStatus: matchStatus,
       spotifyMatchReason: matchReason,
       spotifyMatchCheckedAt: typeof r.spotifyMatchCheckedAt === "string" ? r.spotifyMatchCheckedAt : null,
@@ -777,12 +979,15 @@
       spotifyMeta: r.spotifyMeta && typeof r.spotifyMeta === "object" && !Array.isArray(r.spotifyMeta) ? r.spotifyMeta : null,
       sourceType,
       audioUrl: normalizedUrl,
+      sources: sourceType === "https_url" ? normalizeSources(r.sources, normalizedUrl) : [],
+      preferredQuality: r.preferredQuality === "auto" || r.preferredQuality === "lossless" || r.preferredQuality === "high" || r.preferredQuality === "standard" || r.preferredQuality === "low" ? r.preferredQuality : null,
+      lyrics: r.lyrics && typeof r.lyrics === "object" && !Array.isArray(r.lyrics) ? r.lyrics : null,
       mediaKey: typeof r.mediaKey === "string" ? r.mediaKey : null,
       fileName: typeof r.fileName === "string" ? r.fileName : null,
       mimeType: typeof r.mimeType === "string" ? r.mimeType : null,
       inLibrary: typeof r.inLibrary === "boolean" ? r.inLibrary : !spotifyTrackId,
       replacementEnabled: typeof r.replacementEnabled === "boolean" ? Boolean(r.replacementEnabled && spotifyTrackId) : Boolean(spotifyTrackId),
-      origin: r.origin === "ym-liberty-db" || r.origin === "manual" || r.origin === "liberty-db-import" ? r.origin : "liberty-db-import",
+      origin: r.origin === "ym-liberty-db" || r.origin === "manual" || r.origin === "liberty-db-import" || r.origin === "spotify-liberty-db" ? r.origin : "liberty-db-import",
       originUrl: typeof r.originUrl === "string" ? r.originUrl : normalizedUrl,
       createdAt: typeof r.createdAt === "string" ? r.createdAt : nowIso,
       updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : nowIso
@@ -797,10 +1002,6 @@
     if (candidate.spotifyTrackId) {
       const bySpotify = list.findIndex((t) => t.spotifyTrackId === candidate.spotifyTrackId);
       if (bySpotify >= 0) return bySpotify;
-    }
-    if (candidate.yandexTrackId) {
-      const byYm = list.findIndex((t) => t.yandexTrackId === candidate.yandexTrackId);
-      if (byYm >= 0) return byYm;
     }
     if (candidate.audioUrl) {
       const byUrl = list.findIndex(
@@ -828,9 +1029,9 @@
       return { tracks: [...existingTracks], settings: { ...existingSettings }, summary };
     }
     const obj = rawJson;
-    if (obj.schemaVersion !== 1 && obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) {
+    if (obj.schemaVersion !== 1 && obj.schemaVersion !== 2 && obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) {
       summary.errors.push(
-        `\u041D\u0435\u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u043C\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u0441\u0445\u0435\u043C\u044B: ${String(obj.schemaVersion ?? "\u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442")} (\u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E\u0442\u0441\u044F 1 \u0438 ${LIBERTY_DB_SCHEMA_VERSION}).`
+        `\u041D\u0435\u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u043C\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u0441\u0445\u0435\u043C\u044B: ${String(obj.schemaVersion ?? "\u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442")} (\u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E\u0442\u0441\u044F 1, 2 \u0438 ${LIBERTY_DB_SCHEMA_VERSION}).`
       );
       return { tracks: [...existingTracks], settings: { ...existingSettings }, summary };
     }
@@ -847,12 +1048,11 @@
         summary.errors.push(`\u0417\u0430\u043F\u0438\u0441\u044C #${idx + 1}: ${res.error ?? "\u043E\u0448\u0438\u0431\u043A\u0430 \u0432\u0430\u043B\u0438\u0434\u0430\u0446\u0438\u0438"}`);
         continue;
       }
-      if (res.migrated) summary.migrated++;
+      if (res.migrated || obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) summary.migrated++;
       const incoming = res.record;
       const existingIdx = findExistingIndex(merged, {
         id: incoming.id,
         spotifyTrackId: incoming.spotifyTrackId,
-        yandexTrackId: incoming.yandexTrackId,
         audioUrl: incoming.audioUrl,
         mediaKey: incoming.mediaKey
       });
@@ -862,7 +1062,6 @@
           ...prev,
           spotifyTrackId: incoming.spotifyTrackId ?? prev.spotifyTrackId,
           spotifyUri: incoming.spotifyUri ?? prev.spotifyUri,
-          yandexTrackId: incoming.yandexTrackId ?? prev.yandexTrackId,
           spotifyMatchStatus: incoming.spotifyTrackId && incoming.spotifyMatchStatus === "verified" ? "verified" : prev.spotifyMatchStatus === "verified" && prev.spotifyTrackId ? "verified" : incoming.spotifyMatchStatus,
           spotifyMatchReason: incoming.spotifyMatchReason ?? prev.spotifyMatchReason,
           spotifyMatchCheckedAt: incoming.spotifyMatchCheckedAt ?? prev.spotifyMatchCheckedAt,
@@ -879,12 +1078,15 @@
           spotifyMeta: incoming.spotifyMeta ?? prev.spotifyMeta,
           sourceType: prev.sourceType === "local_handle" || prev.sourceType === "local_blob" ? prev.sourceType : incoming.sourceType,
           audioUrl: incoming.audioUrl ?? prev.audioUrl,
+          sources: incoming.sources.length > 0 ? incoming.sources : prev.sources,
+          preferredQuality: incoming.preferredQuality ?? prev.preferredQuality,
+          lyrics: incoming.lyrics ?? prev.lyrics,
           inLibrary: incoming.inLibrary || prev.inLibrary,
           replacementEnabled: incoming.replacementEnabled,
           originUrl: incoming.originUrl ?? prev.originUrl,
           updatedAt: now
         };
-        const changed = prev.spotifyTrackId !== next.spotifyTrackId || prev.yandexTrackId !== next.yandexTrackId || prev.spotifyMatchStatus !== next.spotifyMatchStatus || prev.title !== next.title || prev.artist !== next.artist || prev.album !== next.album || prev.version !== next.version || prev.coverUrl !== next.coverUrl || prev.audioUrl !== next.audioUrl || prev.inLibrary !== next.inLibrary || prev.replacementEnabled !== next.replacementEnabled;
+        const changed = prev.spotifyTrackId !== next.spotifyTrackId || prev.spotifyMatchStatus !== next.spotifyMatchStatus || prev.title !== next.title || prev.artist !== next.artist || prev.album !== next.album || prev.version !== next.version || prev.coverUrl !== next.coverUrl || prev.audioUrl !== next.audioUrl || prev.inLibrary !== next.inLibrary || prev.replacementEnabled !== next.replacementEnabled;
         if (changed) {
           merged[existingIdx] = next;
           summary.updated++;
@@ -900,119 +1102,30 @@
     if (obj.settings && typeof obj.settings === "object" && !Array.isArray(obj.settings)) {
       const s = obj.settings;
       nextSettings = {
+        ...nextSettings,
         globalReplacementsEnabled: typeof s.globalReplacementsEnabled === "boolean" ? s.globalReplacementsEnabled : nextSettings.globalReplacementsEnabled,
         fallbackToSpotifyOnError: typeof s.fallbackToSpotifyOnError === "boolean" ? s.fallbackToSpotifyOnError : nextSettings.fallbackToSpotifyOnError,
         showActiveIndicator: typeof s.showActiveIndicator === "boolean" ? s.showActiveIndicator : nextSettings.showActiveIndicator,
         remoteLibertyDbUrl: typeof s.remoteLibertyDbUrl === "string" && validateHttpsAudioUrl(s.remoteLibertyDbUrl).valid ? s.remoteLibertyDbUrl.trim() : nextSettings.remoteLibertyDbUrl,
         autoRefreshRemoteDb: typeof s.autoRefreshRemoteDb === "boolean" ? s.autoRefreshRemoteDb : nextSettings.autoRefreshRemoteDb,
-        ymLibertyDbUrl: typeof s.ymLibertyDbUrl === "string" && validateHttpsAudioUrl(s.ymLibertyDbUrl).valid ? s.ymLibertyDbUrl.trim() : nextSettings.ymLibertyDbUrl
+        preferredAudioQuality: s.preferredAudioQuality === "auto" || s.preferredAudioQuality === "lossless" || s.preferredAudioQuality === "high" || s.preferredAudioQuality === "standard" || s.preferredAudioQuality === "low" ? s.preferredAudioQuality : nextSettings.preferredAudioQuality,
+        enableSyncedLyrics: typeof s.enableSyncedLyrics === "boolean" ? s.enableSyncedLyrics : nextSettings.enableSyncedLyrics,
+        lyricsOffsetMs: typeof s.lyricsOffsetMs === "number" && Number.isFinite(s.lyricsOffsetMs) ? s.lyricsOffsetMs : nextSettings.lyricsOffsetMs,
+        appearance: s.appearance && typeof s.appearance === "object" && !Array.isArray(s.appearance) ? {
+          ...DEFAULT_APPEARANCE,
+          ...s.appearance,
+          palette: {
+            ...DEFAULT_APPEARANCE.palette,
+            ...s.appearance.palette || {}
+          },
+          snow: {
+            ...DEFAULT_APPEARANCE.snow,
+            ...s.appearance.snow || {}
+          }
+        } : nextSettings.appearance
       };
     }
     return { tracks: merged, settings: nextSettings, summary };
-  }
-  function importYmLibertyDb(rawJson, existingTracks, options = {}) {
-    const summary = {
-      added: 0,
-      updated: 0,
-      skipped: 0,
-      invalid: 0,
-      migrated: 0,
-      errors: []
-    };
-    if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
-      summary.errors.push("\u041E\u0436\u0438\u0434\u0430\u043B\u0441\u044F JSON-\u043E\u0431\u044A\u0435\u043A\u0442 \u0431\u0430\u0437\u044B YM Liberty \u0441 \u043F\u043E\u043B\u0435\u043C tracks.");
-      return { tracks: [...existingTracks], summary };
-    }
-    const rawTracks = rawJson.tracks;
-    if (!rawTracks || typeof rawTracks !== "object" || Array.isArray(rawTracks)) {
-      summary.errors.push("\u0412 \u0444\u0430\u0439\u043B\u0435 YM Liberty \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u043E\u0431\u044A\u0435\u043A\u0442 tracks.");
-      return { tracks: [...existingTracks], summary };
-    }
-    const filterSet = options.filterIds ? new Set(options.filterIds.map((id) => String(id).trim())) : null;
-    const hints = options.metadataHints ?? {};
-    const merged = [...existingTracks];
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    for (const [rawId, rawUrl] of Object.entries(rawTracks)) {
-      const ymId = String(rawId).trim();
-      if (!ymId) {
-        summary.invalid++;
-        continue;
-      }
-      if (filterSet && !filterSet.has(ymId)) {
-        continue;
-      }
-      const urlCheck = validateHttpsAudioUrl(typeof rawUrl === "string" ? rawUrl : null);
-      if (!urlCheck.valid || !urlCheck.normalized) {
-        summary.invalid++;
-        summary.errors.push(`\u042F\u043D\u0434\u0435\u043A\u0441 ID ${ymId}: ${urlCheck.error ?? "\u043D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL"}`);
-        continue;
-      }
-      const hint = hints[ymId];
-      const existingIdx = merged.findIndex((t) => t.yandexTrackId === ymId);
-      if (existingIdx >= 0) {
-        const prev = merged[existingIdx];
-        let changed = false;
-        const next = { ...prev };
-        if (prev.sourceType === "https_url" && prev.audioUrl !== urlCheck.normalized) {
-          next.audioUrl = urlCheck.normalized;
-          changed = true;
-        }
-        if (prev.originUrl !== urlCheck.normalized) {
-          next.originUrl = urlCheck.normalized;
-          changed = true;
-        }
-        if (hint && prev.title === `\u042F\u043D\u0434\u0435\u043A\u0441 ID ${ymId}` && hint.title) {
-          next.title = hint.title;
-          next.artist = hint.artist || prev.artist;
-          if (hint.album) next.album = hint.album;
-          if (hint.durationMs) next.durationMs = hint.durationMs;
-          if (hint.version) next.version = hint.version;
-          changed = true;
-        }
-        if (changed) {
-          next.updatedAt = now;
-          merged[existingIdx] = next;
-          summary.updated++;
-        } else {
-          summary.skipped++;
-        }
-      } else {
-        const record = {
-          id: `ym_${ymId}`,
-          spotifyTrackId: null,
-          spotifyUri: null,
-          yandexTrackId: ymId,
-          spotifyMatchStatus: "unverified",
-          spotifyMatchReason: "\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u0438\u0437 YM Liberty \u2014 \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0441\u043E\u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0441\u043E Spotify Track ID.",
-          spotifyMatchCheckedAt: null,
-          spotifyMatchManuallyConfirmed: false,
-          spotifyMatchCandidates: [],
-          title: hint?.title || `\u042F\u043D\u0434\u0435\u043A\u0441 ID ${ymId}`,
-          artist: hint?.artist || "",
-          album: hint?.album ?? null,
-          version: hint?.version || "YM Liberty",
-          isrc: null,
-          coverUrl: null,
-          durationMs: hint?.durationMs ?? null,
-          sourceMeta: null,
-          spotifyMeta: null,
-          sourceType: "https_url",
-          audioUrl: urlCheck.normalized,
-          mediaKey: null,
-          fileName: null,
-          mimeType: null,
-          inLibrary: Boolean(options.addToLibrary),
-          replacementEnabled: false,
-          origin: "ym-liberty-db",
-          originUrl: urlCheck.normalized,
-          createdAt: now,
-          updatedAt: now
-        };
-        merged.push(record);
-        summary.added++;
-      }
-    }
-    return { tracks: merged, summary };
   }
 
   // src/liberty-db/matcher.ts
@@ -1080,16 +1193,72 @@
   }
 
   // src/liberty-db/remote-db.ts
-  var REMOTE_LIBERTY_DB_SCHEMA_VERSION = 1;
+  var REMOTE_LIBERTY_DB_SCHEMA_VERSION = 2;
   var DEFAULT_REMOTE_LIBERTY_DB_URL2 = "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json";
-  var REMOTE_DB_CACHE_KEY = "spotify-liberty:remote-db-cache:v1";
+  var REMOTE_DB_CACHE_KEY = "spotify-liberty:remote-db-cache:v2";
   var DEFAULT_REFRESH_COOLDOWN_MS = 30 * 60 * 1e3;
+  function parseRemoteSources(rawSources, primaryUrl) {
+    const out = [];
+    if (Array.isArray(rawSources)) {
+      for (let i = 0; i < rawSources.length; i++) {
+        const s = rawSources[i];
+        if (!s || typeof s !== "object") continue;
+        const rec = s;
+        const urlCheck = validateHttpsAudioUrl(typeof rec.url === "string" ? rec.url : null);
+        if (!urlCheck.valid || !urlCheck.normalized) continue;
+        const format = typeof rec.format === "string" && rec.format.trim() ? rec.format.trim().toUpperCase() : inferFormatFromUrl(urlCheck.normalized);
+        const bitrateKbps = typeof rec.bitrateKbps === "number" && Number.isFinite(rec.bitrateKbps) ? rec.bitrateKbps : null;
+        const sampleRateHz = typeof rec.sampleRateHz === "number" && Number.isFinite(rec.sampleRateHz) ? rec.sampleRateHz : null;
+        const qualityTier = rec.qualityTier === "lossless" || rec.qualityTier === "high" || rec.qualityTier === "standard" || rec.qualityTier === "low" ? rec.qualityTier : inferTier(format, bitrateKbps);
+        const confirmed = Boolean(rec.confirmed);
+        out.push({
+          id: typeof rec.id === "string" && rec.id ? rec.id : `src_${i}`,
+          url: urlCheck.normalized,
+          format,
+          bitrateKbps,
+          sampleRateHz,
+          qualityTier,
+          confirmed,
+          label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : formatVariantLabel({ format, bitrateKbps, sampleRateHz, confirmed })
+        });
+      }
+    }
+    if (out.length === 0) {
+      const format = inferFormatFromUrl(primaryUrl);
+      const tier = inferTier(format, null);
+      out.push({
+        id: "primary",
+        url: primaryUrl,
+        format,
+        bitrateKbps: null,
+        sampleRateHz: null,
+        qualityTier: tier,
+        confirmed: false,
+        label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false })
+      });
+    }
+    return out;
+  }
+  function parseRemoteLyrics(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const r = raw;
+    let url = null;
+    if (typeof r.url === "string" && r.url.trim()) {
+      const check = validateHttpsAudioUrl(r.url);
+      if (check.valid && check.normalized) url = check.normalized;
+    }
+    const inlineText = typeof r.inlineText === "string" && r.inlineText.trim() ? r.inlineText : null;
+    if (!url && !inlineText) return null;
+    const format = r.format === "lrc" || r.format === "json" || r.format === "text" ? r.format : "lrc";
+    const offsetMs = typeof r.offsetMs === "number" && Number.isFinite(r.offsetMs) ? r.offsetMs : 0;
+    return { url, format, offsetMs, inlineText };
+  }
   function validateRemoteLibertyDb(raw) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return { valid: false, activeCount: 0, invalidSkipped: 0, error: "\u041E\u0436\u0438\u0434\u0430\u043B\u0441\u044F JSON-\u043E\u0431\u044A\u0435\u043A\u0442 SpotifyLibertyDB." };
     }
     const obj = raw;
-    if (obj.schemaVersion !== REMOTE_LIBERTY_DB_SCHEMA_VERSION) {
+    if (obj.schemaVersion !== 1 && obj.schemaVersion !== REMOTE_LIBERTY_DB_SCHEMA_VERSION) {
       return {
         valid: false,
         activeCount: 0,
@@ -1143,17 +1312,20 @@
         continue;
       }
       const artists = Array.isArray(r.artists) ? r.artists.map((a) => String(a || "").trim()).filter(Boolean) : [];
+      const sources = parseRemoteSources(r.sources, urlCheck.normalized);
+      const lyrics = parseRemoteLyrics(r.lyrics);
       cleanTracks[parsedSp.id] = {
         spotifyTrackId: parsedSp.id,
         spotifyUri: parsedSp.uri,
-        yandexTrackId: typeof r.yandexTrackId === "string" && r.yandexTrackId.trim() ? r.yandexTrackId.trim() : null,
         title,
         artists,
         album: typeof r.album === "string" && r.album.trim() ? r.album.trim() : null,
         version: typeof r.version === "string" ? r.version.trim() : "\u041E\u0440\u0438\u0433\u0438\u043D\u0430\u043B",
         durationMs: typeof r.durationMs === "number" && Number.isFinite(r.durationMs) ? r.durationMs : null,
         audioUrl: urlCheck.normalized,
-        origin: typeof r.origin === "string" ? r.origin : "ym-liberty-db",
+        sources,
+        lyrics,
+        origin: typeof r.origin === "string" ? r.origin : "spotify-liberty-db",
         verification: {
           status: "verified",
           score: typeof ver.score === "number" ? ver.score : 1,
@@ -1176,7 +1348,7 @@
       activeCount,
       invalidSkipped,
       payload: {
-        schemaVersion: REMOTE_LIBERTY_DB_SCHEMA_VERSION,
+        schemaVersion: obj.schemaVersion,
         dbName: "SpotifyLibertyDB",
         generatedAt: typeof obj.generatedAt === "string" ? obj.generatedAt : (/* @__PURE__ */ new Date()).toISOString(),
         sourceAttribution: obj.sourceAttribution,
@@ -1190,7 +1362,6 @@
       id: `remote_${entry.spotifyTrackId}`,
       spotifyTrackId: entry.spotifyTrackId,
       spotifyUri: entry.spotifyUri,
-      yandexTrackId: entry.yandexTrackId,
       spotifyMatchStatus: "verified",
       spotifyMatchReason: entry.verification.reason,
       spotifyMatchCheckedAt: entry.verification.checkedAt || null,
@@ -1207,12 +1378,15 @@
       spotifyMeta: null,
       sourceType: "https_url",
       audioUrl: entry.audioUrl,
+      sources: entry.sources,
+      preferredQuality: null,
+      lyrics: entry.lyrics,
       mediaKey: null,
       fileName: null,
       mimeType: null,
       inLibrary: false,
       replacementEnabled: true,
-      origin: "ym-liberty-db",
+      origin: "spotify-liberty-db",
       originUrl: entry.audioUrl,
       createdAt: entry.verification.checkedAt || "",
       updatedAt: entry.verification.checkedAt || ""
@@ -1299,10 +1473,6 @@
       const age = Date.now() - Date.parse(this.state.fetchedAt);
       return !Number.isFinite(age) || age >= cooldownMs;
     }
-    /**
-     * Fetches and validates the remote SpotifyLibertyDB JSON.
-     * On network failure or corrupted JSON, preserves the last valid cached database untouched.
-     */
     async refresh(url, force = false, cooldownMs = DEFAULT_REFRESH_COOLDOWN_MS) {
       const urlCheck = validateHttpsAudioUrl(url);
       if (!urlCheck.valid || !urlCheck.normalized) {
@@ -1317,43 +1487,56 @@
           message: `\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442\u0441\u044F \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B\u0439 \u043A\u0435\u0448 SpotifyLibertyDB (${this.state.activeCount} \u0437\u0430\u043C\u0435\u043D).`
         };
       }
-      try {
-        const sep = urlCheck.normalized.includes("?") ? "&" : "?";
-        const resp = await this.fetcher(`${urlCheck.normalized}${sep}t=${Date.now()}`);
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-        const raw = await resp.json();
-        const validation = validateRemoteLibertyDb(raw);
-        if (!validation.valid || !validation.payload) {
-          throw new Error(validation.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0445\u0435\u043C\u0430 JSON.");
-        }
-        this.state = {
-          url: urlCheck.normalized,
-          schemaVersion: validation.payload.schemaVersion,
-          generatedAt: validation.payload.generatedAt,
-          fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          activeCount: validation.activeCount,
-          invalidSkipped: validation.invalidSkipped,
-          lastError: null,
-          tracks: validation.payload.tracks
-        };
-        this.saveCache();
-        return {
-          ok: true,
-          updated: true,
-          message: `SpotifyLibertyDB \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0430: ${validation.activeCount} \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0437\u0430\u043C\u0435\u043D.`
-        };
-      } catch (err) {
-        const msg = `\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F SpotifyLibertyDB (${err instanceof Error ? err.message : String(err)}). \u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043A\u0435\u0448 (${this.state.activeCount} \u0437\u0430\u043C\u0435\u043D).`;
-        this.state = { ...this.state, lastError: msg };
-        this.saveCache();
-        return { ok: false, updated: false, message: msg };
+      const candidates = [urlCheck.normalized];
+      const ghRawMatch = urlCheck.normalized.match(
+        /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.+)$/
+      );
+      if (ghRawMatch) {
+        const [, owner, repo, branch, filePath] = ghRawMatch;
+        candidates.push(`https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`);
       }
+      let lastErr = null;
+      for (const candidateUrl of candidates) {
+        try {
+          const sep = candidateUrl.includes("?") ? "&" : "?";
+          const resp = await this.fetcher(`${candidateUrl}${sep}t=${Date.now()}`);
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const raw = await resp.json();
+          const validation = validateRemoteLibertyDb(raw);
+          if (!validation.valid || !validation.payload) {
+            throw new Error(validation.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0445\u0435\u043C\u0430 JSON.");
+          }
+          this.state = {
+            url: urlCheck.normalized,
+            schemaVersion: validation.payload.schemaVersion,
+            generatedAt: validation.payload.generatedAt,
+            fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            activeCount: validation.activeCount,
+            invalidSkipped: validation.invalidSkipped,
+            lastError: null,
+            tracks: validation.payload.tracks
+          };
+          this.saveCache();
+          return {
+            ok: true,
+            updated: true,
+            message: `SpotifyLibertyDB v${validation.payload.schemaVersion} \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0430: ${validation.activeCount} \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0437\u0430\u043C\u0435\u043D.`
+          };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      const msg = `\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F SpotifyLibertyDB (${lastErr instanceof Error ? lastErr.message : String(lastErr)}). \u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043A\u0435\u0448 (${this.state.activeCount} \u0437\u0430\u043C\u0435\u043D).`;
+      this.state = { ...this.state, lastError: msg };
+      this.saveCache();
+      return { ok: false, updated: false, message: msg };
     }
   };
 
   // src/liberty-db/store.ts
+  var STORAGE_KEY_V3 = "spotify-liberty:liberty-db:v3";
   var STORAGE_KEY_V2 = "spotify-liberty:liberty-db:v2";
   var STORAGE_KEY_V1 = "spotify-liberty:liberty-db:v1";
   function getDefaultStorage() {
@@ -1392,7 +1575,14 @@
   }
   var LibertyDbStore = class {
     tracks = [];
-    settings = { ...DEFAULT_SETTINGS };
+    settings = {
+      ...DEFAULT_SETTINGS,
+      appearance: {
+        ...DEFAULT_APPEARANCE,
+        palette: { ...DEFAULT_APPEARANCE.palette },
+        snow: { ...DEFAULT_APPEARANCE.snow }
+      }
+    };
     listeners = /* @__PURE__ */ new Set();
     storage;
     remoteDb;
@@ -1417,16 +1607,17 @@
       return this.remoteDb.refresh(this.settings.remoteLibertyDbUrl, force);
     }
     load() {
-      const rawV2 = this.storage.getItem(STORAGE_KEY_V2);
-      const rawV1 = rawV2 ? null : this.storage.getItem(STORAGE_KEY_V1);
-      const raw = rawV2 ?? rawV1;
+      const rawV3 = this.storage.getItem(STORAGE_KEY_V3);
+      const rawV2 = rawV3 ? null : this.storage.getItem(STORAGE_KEY_V2);
+      const rawV1 = rawV3 || rawV2 ? null : this.storage.getItem(STORAGE_KEY_V1);
+      const raw = rawV3 ?? rawV2 ?? rawV1;
       if (!raw) return;
       try {
         const parsed = JSON.parse(raw);
         if (!parsed || !Array.isArray(parsed.tracks)) return;
         const now = (/* @__PURE__ */ new Date()).toISOString();
         const loaded = [];
-        let needsPersistMigration = Boolean(rawV1) || parsed.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION;
+        let needsPersistMigration = Boolean(rawV2 || rawV1) || parsed.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION;
         for (const item of parsed.tracks) {
           const res = migrateRawTrackRecord(item, now);
           if (res.record) {
@@ -1436,7 +1627,17 @@
         }
         this.tracks = loaded;
         if (parsed.settings && typeof parsed.settings === "object") {
-          this.settings = { ...DEFAULT_SETTINGS, ...parsed.settings };
+          const ps = parsed.settings;
+          this.settings = {
+            ...DEFAULT_SETTINGS,
+            ...ps,
+            appearance: {
+              ...DEFAULT_APPEARANCE,
+              ...ps.appearance || {},
+              palette: { ...DEFAULT_APPEARANCE.palette, ...ps.appearance?.palette || {} },
+              snow: { ...DEFAULT_APPEARANCE.snow, ...ps.appearance?.snow || {} }
+            }
+          };
         }
         if (needsPersistMigration) {
           this.persist();
@@ -1447,7 +1648,7 @@
     }
     persist() {
       const snapshot = buildLibertyDbExport(this.tracks, this.settings);
-      this.storage.setItem(STORAGE_KEY_V2, JSON.stringify(snapshot));
+      this.storage.setItem(STORAGE_KEY_V3, JSON.stringify(snapshot));
       for (const listener of this.listeners) {
         try {
           listener();
@@ -1467,19 +1668,52 @@
       return this.tracks.find((t) => t.id === id);
     }
     getReplacements() {
-      return this.tracks.filter(
-        (t) => t.spotifyTrackId !== null || t.yandexTrackId !== null || t.origin === "ym-liberty-db"
-      );
+      return this.tracks.filter((t) => t.spotifyTrackId !== null || !t.inLibrary);
     }
     getLibraryTracks() {
       return this.tracks.filter((t) => t.inLibrary);
     }
     getSettings() {
-      return { ...this.settings };
+      return {
+        ...this.settings,
+        appearance: {
+          ...this.settings.appearance,
+          palette: { ...this.settings.appearance.palette },
+          snow: { ...this.settings.appearance.snow }
+        }
+      };
     }
     updateSettings(patch) {
-      this.settings = { ...this.settings, ...patch };
+      this.settings = {
+        ...this.settings,
+        ...patch,
+        appearance: patch.appearance ? {
+          ...this.settings.appearance,
+          ...patch.appearance,
+          palette: { ...this.settings.appearance.palette, ...patch.appearance.palette || {} },
+          snow: { ...this.settings.appearance.snow, ...patch.appearance.snow || {} }
+        } : this.settings.appearance
+      };
       this.persist();
+    }
+    updateAppearance(patch) {
+      this.updateSettings({
+        appearance: {
+          ...this.settings.appearance,
+          ...patch,
+          palette: { ...this.settings.appearance.palette, ...patch.palette || {} },
+          snow: { ...this.settings.appearance.snow, ...patch.snow || {} }
+        }
+      });
+    }
+    resetAppearance() {
+      this.updateSettings({
+        appearance: {
+          ...DEFAULT_APPEARANCE,
+          palette: { ...DEFAULT_APPEARANCE.palette },
+          snow: { ...DEFAULT_APPEARANCE.snow }
+        }
+      });
     }
     addTrack(input) {
       const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -1493,7 +1727,6 @@
         id: input.id || generateRecordId(),
         spotifyTrackId: parsedSpotify?.id ?? null,
         spotifyUri: parsedSpotify?.uri ?? null,
-        yandexTrackId: input.yandexTrackId ?? null,
         spotifyMatchStatus: input.spotifyMatchStatus ?? (parsedSpotify ? input.spotifyMatchManuallyConfirmed ? "verified" : "unverified" : "unverified"),
         spotifyMatchReason: input.spotifyMatchReason ?? null,
         spotifyMatchCheckedAt: input.spotifyMatchCheckedAt ?? null,
@@ -1510,6 +1743,9 @@
         spotifyMeta: input.spotifyMeta ?? null,
         sourceType: input.sourceType,
         audioUrl: input.audioUrl,
+        sources: input.sources ?? [],
+        preferredQuality: input.preferredQuality ?? null,
+        lyrics: input.lyrics ?? null,
         mediaKey: input.mediaKey,
         fileName: input.fileName,
         mimeType: input.mimeType,
@@ -1564,9 +1800,6 @@
       await deleteStoredMedia(existing.mediaKey, existing.sourceType);
       return true;
     }
-    /**
-     * Explicitly binds a Spotify Track ID (manual user confirmation).
-     */
     bindSpotifyId(recordId, spotifyInput, enableReplacement = true, spotifyMeta) {
       const parsed = parseSpotifyTrackInput(spotifyInput);
       if (!parsed) return null;
@@ -1581,9 +1814,6 @@
         replacementEnabled: enableReplacement
       });
     }
-    /**
-     * Applies the output of verifyTrackRecordAgainstSpotify() to an existing record.
-     */
     applyVerificationResult(recordId, result) {
       const prev = this.getTrackById(recordId);
       if (!prev) return null;
@@ -1606,20 +1836,32 @@
       });
     }
     /**
-     * Resolves active replacement by Spotify Track ID with explicit priority:
-     * 1. User's local LibertyDB record (if present & enabled -> plays user's record;
-     *    if present & explicitly disabled -> suppresses remote DB for this track!).
-     * 2. Cached verified entry from remote SpotifyLibertyDB.
+     * Resolves active replacement strictly by Spotify Track ID:
+     * 1. User's local LibertyDB record/override takes absolute priority (including explicit disable).
+     * 2. Verified entry from centralized SpotifyLibertyDB cache.
      */
     findReplacementForSpotifyTrack(spotifyIdOrUri) {
       if (!this.settings.globalReplacementsEnabled || !spotifyIdOrUri) return null;
       const parsed = parseSpotifyTrackInput(spotifyIdOrUri);
       if (!parsed) return null;
       const userOverride = this.tracks.find((t) => t.spotifyTrackId === parsed.id);
-      if (userOverride) {
-        return findExplicitReplacement([userOverride], parsed.id, true);
-      }
       const remoteEntry = this.remoteDb.getBySpotifyTrackId(parsed.id);
+      if (userOverride) {
+        const resolved = findExplicitReplacement([userOverride], parsed.id, true);
+        if (!resolved) return null;
+        if (remoteEntry) {
+          const hasConfirmedLocal = resolved.sources.some((s) => s.confirmed);
+          const sameAudio = resolved.audioUrl && resolved.audioUrl === remoteEntry.audioUrl;
+          if (!hasConfirmedLocal && sameAudio && remoteEntry.sources.some((s) => s.confirmed)) {
+            return {
+              ...resolved,
+              sources: remoteEntry.sources,
+              lyrics: resolved.lyrics ?? remoteEntry.lyrics
+            };
+          }
+        }
+        return resolved;
+      }
       if (remoteEntry) {
         return remoteEntryToTrackRecord(remoteEntry);
       }
@@ -1635,12 +1877,6 @@
       const res = importLibertyDbJson(rawJson, this.tracks, this.settings);
       this.tracks = res.tracks;
       this.settings = res.settings;
-      this.persist();
-      return res.summary;
-    }
-    importYmLiberty(rawJson, options) {
-      const res = importYmLibertyDb(rawJson, this.tracks, options);
-      this.tracks = res.tracks;
       this.persist();
       return res.summary;
     }
@@ -1786,9 +2022,11 @@
     bypassedTrackKey = null;
     lastSpotifyPauseIssuedAt = 0;
     lastHandledSpotifyKey = null;
+    activeLoadedUrl = null;
     state = {
       mode: "idle",
       activeRecord: null,
+      activeQuality: null,
       replacedSpotifyId: null,
       isLoading: false,
       isPlaying: false,
@@ -2000,12 +2238,14 @@
         libraryQueueIndex: -1
       });
       try {
-        const resolved = await this.resolveSource(record);
+        const pref = this.store.getSettings().preferredAudioQuality;
+        const resolved = await this.resolveSource(record, pref);
         if (gen !== this.generationId) {
           resolved.revoke();
           return;
         }
         this.activeRevoke = resolved.revoke;
+        this.activeLoadedUrl = resolved.url;
         this.issueSpotifyPause();
         this.syncVolumeFromSpotify();
         await this.loadWithFallbacks(resolved, gen);
@@ -2018,6 +2258,7 @@
           isLoading: false,
           isPlaying: !this.audio.paused,
           durationSec: this.audio.duration,
+          activeQuality: resolved.selectedQuality ?? null,
           error: null
         });
       } catch (err) {
@@ -2051,12 +2292,14 @@
         libraryQueueIndex: idx
       });
       try {
-        const resolved = await this.resolveSource(record);
+        const pref = this.store.getSettings().preferredAudioQuality;
+        const resolved = await this.resolveSource(record, pref);
         if (gen !== this.generationId) {
           resolved.revoke();
           return;
         }
         this.activeRevoke = resolved.revoke;
+        this.activeLoadedUrl = resolved.url;
         this.issueSpotifyPause();
         this.syncVolumeFromSpotify();
         await this.loadWithFallbacks(resolved, gen);
@@ -2068,6 +2311,7 @@
           isLoading: false,
           isPlaying: !this.audio.paused,
           durationSec: this.audio.duration,
+          activeQuality: resolved.selectedQuality ?? null,
           error: null
         });
       } catch (err) {
@@ -2213,12 +2457,67 @@
         this.spotify.back();
       }
     }
+    /**
+     * Switches audio quality during active playback while preserving position and play/pause state.
+     * Uses generationId guard to prevent double audio or stale loads.
+     */
+    async switchQuality(preference) {
+      if (this.state.mode === "idle" || !this.state.activeRecord) return;
+      const record = this.state.activeRecord;
+      const resumeSec = this.audio.currentTime || this.state.currentTimeSec || 0;
+      const wasPlaying = !this.audio.paused && this.state.isPlaying;
+      const gen = ++this.generationId;
+      try {
+        const resolved = await this.resolveSource(record, preference);
+        if (gen !== this.generationId) {
+          resolved.revoke();
+          return;
+        }
+        if (resolved.url === this.activeLoadedUrl) {
+          resolved.revoke();
+          this.setState({ activeQuality: resolved.selectedQuality ?? null });
+          return;
+        }
+        this.stopAudioInternal();
+        this.activeRevoke = resolved.revoke;
+        this.activeLoadedUrl = resolved.url;
+        this.issueSpotifyPause();
+        this.syncVolumeFromSpotify();
+        this.setState({ isLoading: true, activeQuality: resolved.selectedQuality ?? null });
+        await this.loadWithFallbacks(resolved, gen);
+        if (gen !== this.generationId) {
+          this.stopAudioInternal();
+          return;
+        }
+        if (resumeSec > 0.2) {
+          this.audio.seek(resumeSec);
+        }
+        if (!wasPlaying) {
+          this.audio.pause();
+        }
+        this.issueSpotifyPause();
+        this.setState({
+          isLoading: false,
+          isPlaying: wasPlaying && !this.audio.paused,
+          currentTimeSec: this.audio.currentTime,
+          durationSec: this.audio.duration,
+          activeQuality: resolved.selectedQuality ?? null,
+          error: null
+        });
+      } catch (err) {
+        if (gen !== this.generationId) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.handlePlaybackFailure(gen, `\u041E\u0448\u0438\u0431\u043A\u0430 \u043F\u0435\u0440\u0435\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u0430: ${msg}`);
+      }
+    }
     stopToIdle() {
       this.generationId++;
+      this.activeLoadedUrl = null;
       this.stopAudioInternal();
       this.setState({
         mode: "idle",
         activeRecord: null,
+        activeQuality: null,
         replacedSpotifyId: null,
         isLoading: false,
         isPlaying: false,
@@ -2377,6 +2676,957 @@
       unsubEngine();
     };
   }
+
+  // src/spotify-liberty/ui/appearance-manager.ts
+  var FONT_LINK_ID = "spotify-liberty-google-font";
+  var THEME_STYLE_ID = "spotify-liberty-appearance-vars";
+  var FONT_DB_NAME = "SpotifyLibertyFontDB";
+  var FONT_STORE = "custom_fonts";
+  var FONT_PRESETS = [
+    {
+      id: "default",
+      label: "\u0421\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u044B\u0439 Spotify",
+      cssFamily: "",
+      googleSpec: null,
+      supportedWeights: [400, 500, 600, 700],
+      cyrillic: "full",
+      licenseNote: "\u0412\u0441\u0442\u0440\u043E\u0435\u043D\u043D\u044B\u0439 \u0448\u0440\u0438\u0444\u0442 Spotify Mix UI"
+    },
+    {
+      id: "unbounded",
+      label: "Unbounded",
+      cssFamily: '"Unbounded"',
+      googleSpec: "Unbounded:wght@300;400;500;600;700",
+      supportedWeights: [300, 400, 500, 600, 700],
+      cyrillic: "full",
+      licenseNote: "Google Fonts \u2022 SIL OFL 1.1 \u2022 \u041F\u043E\u043B\u043D\u0430\u044F \u043A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430"
+    },
+    {
+      id: "google-sans-flex",
+      label: "Google Sans Flex",
+      cssFamily: '"Google Sans Flex"',
+      googleSpec: "Google+Sans+Flex:wght@300;400;500;600;700",
+      supportedWeights: [300, 400, 500, 600, 700],
+      cyrillic: "full",
+      licenseNote: "Google Fonts \u2022 Open Font License \u2022 \u041A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430 \u0438 \u043B\u0430\u0442\u0438\u043D\u0438\u0446\u0430"
+    },
+    {
+      id: "rubik",
+      label: "Rubik",
+      cssFamily: '"Rubik"',
+      googleSpec: "Rubik:wght@300;400;500;600;700",
+      supportedWeights: [300, 400, 500, 600, 700],
+      cyrillic: "full",
+      licenseNote: "Google Fonts \u2022 SIL OFL 1.1 \u2022 \u041F\u043E\u043B\u043D\u0430\u044F \u043A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430"
+    },
+    {
+      id: "inter",
+      label: "Inter",
+      cssFamily: '"Inter"',
+      googleSpec: "Inter:wght@300;400;500;600;700",
+      supportedWeights: [300, 400, 500, 600, 700],
+      cyrillic: "full",
+      licenseNote: "Google Fonts \u2022 SIL OFL 1.1 \u2022 \u041F\u043E\u043B\u043D\u0430\u044F \u043A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430"
+    },
+    {
+      id: "lato",
+      label: "Lato",
+      cssFamily: '"Lato"',
+      googleSpec: "Lato:wght@300;400;700",
+      supportedWeights: [300, 400, 700],
+      cyrillic: "fallback",
+      licenseNote: "Google Fonts \u2022 SIL OFL 1.1 \u2022 \u041B\u0430\u0442\u0438\u043D\u0438\u0446\u0430/\u0446\u0438\u0444\u0440\u044B (\u043A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430 \u0447\u0435\u0440\u0435\u0437 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0439 \u0440\u0435\u0437\u0435\u0440\u0432)"
+    },
+    {
+      id: "minecraft-pixel",
+      label: "Minecraft (\u043F\u0438\u043A\u0441\u0435\u043B\u044C\u043D\u044B\u0439 Press Start 2P)",
+      cssFamily: '"Press Start 2P"',
+      googleSpec: "Press+Start+2P",
+      supportedWeights: [400],
+      cyrillic: "full",
+      licenseNote: "SIL OFL 1.1 (\u043A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430) \u2022 \u041E\u0440\u0438\u0433\u0438\u043D\u0430\u043B\u044C\u043D\u044B\u0439 \u0448\u0440\u0438\u0444\u0442 Mojang Minecraft \u043D\u0435\u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D \u2014 \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u0435 \u0441\u0432\u043E\u0439 .ttf/.woff2 \u043D\u0438\u0436\u0435 \u043F\u0440\u0438 \u043D\u0435\u043E\u0431\u0445\u043E\u0434\u0438\u043C\u043E\u0441\u0442\u0438"
+    },
+    {
+      id: "jetbrains-mono",
+      label: "JetBrains Mono",
+      cssFamily: '"JetBrains Mono"',
+      googleSpec: "JetBrains+Mono:wght@300;400;500;600;700",
+      supportedWeights: [300, 400, 500, 600, 700],
+      cyrillic: "full",
+      licenseNote: "Google Fonts \u2022 SIL OFL 1.1 \u2022 \u041F\u043E\u043B\u043D\u0430\u044F \u043A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430"
+    }
+  ];
+  var THEME_PRESETS = [
+    {
+      id: "spotify-default",
+      label: "Spotify \u0421\u0442\u0430\u043D\u0434\u0430\u0440\u0442",
+      palette: { bg: "#121212", surface: "#181818", text: "#ffffff", subtext: "#b3b3b3", accent: "#1db954" }
+    },
+    {
+      id: "amoled-dark",
+      label: "AMOLED \u0427\u0451\u0440\u043D\u0430\u044F",
+      palette: { bg: "#000000", surface: "#0e0e10", text: "#ffffff", subtext: "#a1a1aa", accent: "#22c55e" }
+    },
+    {
+      id: "midnight-blue",
+      label: "\u041F\u043E\u043B\u0443\u043D\u043E\u0447\u043D\u044B\u0439 \u0441\u0438\u043D\u0438\u0439",
+      palette: { bg: "#0b1220", surface: "#131e33", text: "#f1f5f9", subtext: "#94a3b8", accent: "#38bdf8" }
+    },
+    {
+      id: "graphite",
+      label: "\u0413\u0440\u0430\u0444\u0438\u0442",
+      palette: { bg: "#1a1c20", surface: "#24272e", text: "#f3f4f6", subtext: "#9ca3af", accent: "#a78bfa" }
+    },
+    {
+      id: "warm-charcoal",
+      label: "\u0422\u0451\u043F\u043B\u044B\u0439 \u0443\u0433\u043E\u043B\u044C",
+      palette: { bg: "#181311", surface: "#241d19", text: "#faf5f0", subtext: "#c2ab9b", accent: "#f59e0b" }
+    },
+    {
+      id: "light",
+      label: "\u0421\u0432\u0435\u0442\u043B\u0430\u044F",
+      palette: { bg: "#f4f5f7", surface: "#ffffff", text: "#111827", subtext: "#4b5563", accent: "#15803d" }
+    }
+  ];
+  var ACCENT_SWATCHES = [
+    "#1db954",
+    "#38bdf8",
+    "#8b5cf6",
+    "#f43f5e",
+    "#f59e0b",
+    "#14b8a6",
+    "#ec4899",
+    "#ef4444"
+  ];
+  function isValidHexColor(hex) {
+    return /^#[0-9a-fA-F]{6}$/.test((hex || "").trim());
+  }
+  function hexToRgb(hex) {
+    const clean = hex.replace("#", "");
+    if (clean.length !== 6) return [29, 185, 84];
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16)
+    ];
+  }
+  function relativeLuminance([r, g, b]) {
+    const f = (c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  }
+  function computeContrastRatio(hexA, hexB) {
+    const l1 = relativeLuminance(hexToRgb(hexA));
+    const l2 = relativeLuminance(hexToRgb(hexB));
+    const lighter = Math.max(l1, l2);
+    const darker = Math.min(l1, l2);
+    return Math.round((lighter + 0.05) / (darker + 0.05) * 100) / 100;
+  }
+  function pickReadableForeground(bgHex) {
+    const whiteRatio = computeContrastRatio(bgHex, "#ffffff");
+    const blackRatio = computeContrastRatio(bgHex, "#000000");
+    return blackRatio >= whiteRatio ? "#000000" : "#ffffff";
+  }
+  function adjustHexBrightness(hex, delta) {
+    const [r, g, b] = hexToRgb(hex);
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    const toHex = (v) => clampByte(v).toString(16).padStart(2, "0");
+    return `#${toHex(r + delta)}${toHex(g + delta)}${toHex(b + delta)}`;
+  }
+  var fontDbPromise = null;
+  function openFontDb() {
+    if (!fontDbPromise) {
+      fontDbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(FONT_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(FONT_STORE)) {
+            req.result.createObjectStore(FONT_STORE, { keyPath: "key" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    return fontDbPromise;
+  }
+  async function importCustomFontFile() {
+    return new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".woff2,.woff,.ttf,font/woff2,font/woff,font/ttf";
+      input.style.display = "none";
+      document.body.appendChild(input);
+      input.addEventListener("cancel", () => {
+        input.remove();
+        resolve(null);
+      });
+      input.addEventListener("change", async () => {
+        const file = input.files?.[0];
+        input.remove();
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        const ext = file.name.split(".").pop()?.toLowerCase() || "";
+        if (!["woff2", "woff", "ttf"].includes(ext)) {
+          resolve(null);
+          return;
+        }
+        try {
+          const buf = await file.arrayBuffer();
+          const key = `font_${Date.now().toString(36)}`;
+          const name = file.name.replace(/\.[^.]+$/, "").trim() || "CustomFont";
+          const db = await openFontDb();
+          await new Promise((res, rej) => {
+            const tx = db.transaction(FONT_STORE, "readwrite");
+            tx.objectStore(FONT_STORE).put({ key, name, buffer: buf });
+            tx.oncomplete = () => res();
+            tx.onerror = () => rej(tx.error);
+          });
+          await registerCustomFontFace(key);
+          resolve({ key, name });
+        } catch {
+          resolve(null);
+        }
+      });
+      input.click();
+    });
+  }
+  async function registerCustomFontFace(key) {
+    try {
+      const db = await openFontDb();
+      const rec = await new Promise((res, rej) => {
+        const tx = db.transaction(FONT_STORE, "readonly");
+        const req = tx.objectStore(FONT_STORE).get(key);
+        req.onsuccess = () => res(req.result ?? null);
+        req.onerror = () => rej(req.error);
+      });
+      if (!rec?.buffer || typeof FontFace === "undefined") return false;
+      const face = new FontFace("SpotifyLibertyCustomFont", rec.buffer);
+      await face.load();
+      document.fonts.add(face);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function getPresetById(id) {
+    return FONT_PRESETS.find((f) => f.id === id);
+  }
+  var AppearanceManager = class {
+    loadedCustomKey = null;
+    async apply(settings) {
+      if (typeof document === "undefined") return;
+      const noTransitions = settings.disableAllEffects || !settings.smoothTransitions;
+      const noBlur = settings.disableAllEffects || !settings.backdropBlur;
+      document.body.classList.toggle("sl-no-transitions", noTransitions);
+      document.body.classList.toggle("sl-no-blur", noBlur);
+      let activeFontStack = "";
+      const existingLink = document.getElementById(FONT_LINK_ID);
+      if (settings.fontPreset === "custom" && settings.customFontKey) {
+        if (this.loadedCustomKey !== settings.customFontKey) {
+          await registerCustomFontFace(settings.customFontKey);
+          this.loadedCustomKey = settings.customFontKey;
+        }
+        activeFontStack = '"SpotifyLibertyCustomFont", "Spotify Mix UI", system-ui, sans-serif';
+        existingLink?.remove();
+      } else {
+        const preset = getPresetById(settings.fontPreset);
+        if (preset?.googleSpec) {
+          const href = `https://fonts.googleapis.com/css2?family=${preset.googleSpec}&display=swap`;
+          if (!existingLink || existingLink.href !== href) {
+            existingLink?.remove();
+            const link = document.createElement("link");
+            link.id = FONT_LINK_ID;
+            link.rel = "stylesheet";
+            link.href = href;
+            document.head.appendChild(link);
+          }
+          activeFontStack = `${preset.cssFamily}, "Spotify Mix UI", system-ui, -apple-system, sans-serif`;
+        } else {
+          existingLink?.remove();
+        }
+      }
+      const isDefaultSpotify = settings.themePreset === "spotify-default" && settings.palette.bg.toLowerCase() === "#121212" && settings.palette.surface.toLowerCase() === "#181818" && settings.palette.text.toLowerCase() === "#ffffff" && settings.palette.subtext.toLowerCase() === "#b3b3b3" && settings.palette.accent.toLowerCase() === "#1db954";
+      let styleEl = document.getElementById(THEME_STYLE_ID);
+      if (isDefaultSpotify && !activeFontStack && settings.fontSizePx === 14 && settings.fontWeight === 400) {
+        styleEl?.remove();
+        return;
+      }
+      if (!styleEl) {
+        styleEl = document.createElement("style");
+        styleEl.id = THEME_STYLE_ID;
+        document.head.appendChild(styleEl);
+      }
+      const p = settings.palette;
+      const accentHover = adjustHexBrightness(p.accent, 18);
+      const accentFg = pickReadableForeground(p.accent);
+      const [ar, ag, ab] = hexToRgb(p.accent);
+      const [br, bg, bb] = hexToRgb(p.bg);
+      const [sr, sg, sb] = hexToRgb(p.surface);
+      const [tr, tg, tb] = hexToRgb(p.text);
+      const fontCss = activeFontStack ? `
+      :root {
+        --sl-font-family: ${activeFontStack};
+        --encore-body-font-stack: ${activeFontStack};
+        --encore-title-font-stack: ${activeFontStack};
+        --font-family: ${activeFontStack};
+      }
+      body, .sl-overlay, .sl-lyrics-container {
+        font-family: var(--sl-font-family);
+        font-size: ${settings.fontSizePx}px;
+        font-weight: ${settings.fontWeight};
+      }
+      /* Preserve Spotify SVG icons & icon classes untouched */
+      svg, [class*="icon"], [data-encore-id="icon"] {
+        font-family: initial;
+      }
+    ` : `
+      .sl-overlay, .sl-lyrics-container {
+        font-size: ${settings.fontSizePx}px;
+        font-weight: ${settings.fontWeight};
+      }
+    `;
+      const paletteCss = isDefaultSpotify ? `
+      :root {
+        --sl-bg: ${p.bg};
+        --sl-surface: ${p.surface};
+        --sl-text: ${p.text};
+        --sl-subtext: ${p.subtext};
+        --sl-accent: ${p.accent};
+        --sl-accent-hover: ${accentHover};
+        --sl-accent-fg: ${accentFg};
+      }
+    ` : `
+      :root, .encore-dark-theme, .encore-layout-themes {
+        --sl-bg: ${p.bg};
+        --sl-surface: ${p.surface};
+        --sl-text: ${p.text};
+        --sl-subtext: ${p.subtext};
+        --sl-accent: ${p.accent};
+        --sl-accent-hover: ${accentHover};
+        --sl-accent-fg: ${accentFg};
+        --spice-main: ${p.bg} !important;
+        --spice-rgb-main: ${br}, ${bg}, ${bb} !important;
+        --spice-card: ${p.surface} !important;
+        --spice-rgb-card: ${sr}, ${sg}, ${sb} !important;
+        --spice-sidebar: ${p.bg} !important;
+        --spice-player: ${p.surface} !important;
+        --spice-text: ${p.text} !important;
+        --spice-rgb-text: ${tr}, ${tg}, ${tb} !important;
+        --spice-subtext: ${p.subtext} !important;
+        --spice-button: ${p.accent} !important;
+        --spice-button-active: ${accentHover} !important;
+        --spice-tab-active: ${p.surface} !important;
+        --background-base: ${p.bg} !important;
+        --background-elevated-base: ${p.surface} !important;
+        --text-base: ${p.text} !important;
+        --text-subdued: ${p.subtext} !important;
+        --text-bright-accent: ${p.accent} !important;
+        --essential-bright-accent: ${p.accent} !important;
+        --progress-bar-active-fg-color: ${p.accent} !important;
+      }
+      .encore-bright-accent-set {
+        --background-base: ${p.accent} !important;
+        --background-highlight: ${accentHover} !important;
+        --background-press: ${p.accent} !important;
+        --text-base: ${accentFg} !important;
+      }
+      .x-progressBar-fillColor {
+        background-color: ${p.accent} !important;
+      }
+      ::selection {
+        background: rgba(${ar}, ${ag}, ${ab}, 0.35);
+        color: ${p.text};
+      }
+    `;
+      styleEl.textContent = `${paletteCss}
+${fontCss}`;
+    }
+    destroy() {
+      document.getElementById(FONT_LINK_ID)?.remove();
+      document.getElementById(THEME_STYLE_ID)?.remove();
+      document.body.classList.remove("sl-no-transitions", "sl-no-blur");
+    }
+  };
+
+  // src/spotify-liberty/ui/effects-manager.ts
+  var CANVAS_ID = "spotify-liberty-snow-canvas";
+  var EffectsManager = class {
+    canvas = null;
+    ctx = null;
+    flakes = [];
+    rafId = null;
+    lastTs = 0;
+    currentSnow = null;
+    active = false;
+    onResize = () => this.resizeCanvas();
+    onVisibility = () => this.handleVisibility();
+    constructor() {
+      if (typeof window !== "undefined") {
+        window.addEventListener("resize", this.onResize, { passive: true });
+        document.addEventListener("visibilitychange", this.onVisibility);
+      }
+    }
+    isSnowRunning() {
+      return this.active && this.rafId !== null;
+    }
+    apply(appearance) {
+      const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      const shouldRun = appearance.snow.enabled && !appearance.disableAllEffects && !reducedMotion;
+      if (!shouldRun) {
+        this.stopSnow();
+        return;
+      }
+      this.currentSnow = { ...appearance.snow };
+      this.startSnow();
+    }
+    startSnow() {
+      if (!this.currentSnow || typeof document === "undefined") return;
+      if (!this.canvas) {
+        const c = document.createElement("canvas");
+        c.id = CANVAS_ID;
+        c.setAttribute("aria-hidden", "true");
+        c.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:9000;";
+        document.body.appendChild(c);
+        this.canvas = c;
+        this.ctx = c.getContext("2d");
+        this.resizeCanvas();
+      }
+      this.syncFlakeCount();
+      this.active = true;
+      if (!document.hidden && this.rafId === null) {
+        this.lastTs = performance.now();
+        this.rafId = requestAnimationFrame((ts) => this.tick(ts));
+      }
+    }
+    stopSnow() {
+      this.active = false;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.canvas?.remove();
+      this.canvas = null;
+      this.ctx = null;
+      this.flakes = [];
+    }
+    handleVisibility() {
+      if (!this.active) return;
+      if (document.hidden) {
+        if (this.rafId !== null) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = null;
+        }
+      } else if (this.rafId === null) {
+        this.lastTs = performance.now();
+        this.rafId = requestAnimationFrame((ts) => this.tick(ts));
+      }
+    }
+    resizeCanvas() {
+      if (!this.canvas) return;
+      this.canvas.width = window.innerWidth;
+      this.canvas.height = window.innerHeight;
+    }
+    syncFlakeCount() {
+      if (!this.currentSnow || !this.canvas) return;
+      const target = Math.max(5, Math.min(180, Math.round(this.currentSnow.intensity)));
+      const w = this.canvas.width || window.innerWidth || 1280;
+      const h = this.canvas.height || window.innerHeight || 720;
+      while (this.flakes.length < target) {
+        this.flakes.push(this.createFlake(w, Math.random() * h));
+      }
+      if (this.flakes.length > target) {
+        this.flakes.length = target;
+      }
+    }
+    createFlake(w, y) {
+      const baseSize = this.currentSnow?.size ?? 3;
+      const baseSpeed = this.currentSnow?.speed ?? 1;
+      const r = Math.max(1, baseSize * (0.55 + Math.random() * 0.9));
+      return {
+        x: Math.random() * w,
+        y,
+        r,
+        vy: (26 + Math.random() * 44) * baseSpeed,
+        vx: (Math.random() - 0.5) * 18 * baseSpeed,
+        alpha: 0.4 + Math.random() * 0.6,
+        phase: Math.random() * Math.PI * 2
+      };
+    }
+    tick(now) {
+      if (!this.active || !this.ctx || !this.canvas || !this.currentSnow) {
+        this.rafId = null;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(1e-3, (now - this.lastTs) / 1e3));
+      this.lastTs = now;
+      const w = this.canvas.width;
+      const h = this.canvas.height;
+      const globalOpacity = Math.max(0.05, Math.min(1, this.currentSnow.opacity));
+      const speedMul = this.currentSnow.speed;
+      this.ctx.clearRect(0, 0, w, h);
+      for (const f of this.flakes) {
+        f.phase += dt * 1.4;
+        f.y += f.vy * dt * (speedMul > 0 ? 1 : 0.1);
+        f.x += (f.vx + Math.sin(f.phase) * 14) * dt;
+        if (f.y - f.r > h) {
+          f.y = -f.r;
+          f.x = Math.random() * w;
+        } else if (f.x < -f.r) {
+          f.x = w + f.r;
+        } else if (f.x > w + f.r) {
+          f.x = -f.r;
+        }
+        this.ctx.beginPath();
+        this.ctx.fillStyle = `rgba(255, 255, 255, ${(f.alpha * globalOpacity).toFixed(3)})`;
+        this.ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        this.ctx.fill();
+      }
+      this.rafId = requestAnimationFrame((ts) => this.tick(ts));
+    }
+    destroy() {
+      this.stopSnow();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("resize", this.onResize);
+        document.removeEventListener("visibilitychange", this.onVisibility);
+      }
+    }
+  };
+
+  // src/liberty-db/lyrics.ts
+  var LRC_TIMESTAMP_REGEX = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  var LRC_OFFSET_REGEX = /^\[offset:\s*([+-]?\d+)\s*\]$/i;
+  function parseLrcText(raw, extraOffsetMs = 0, providerLabel = "LRC") {
+    const rawLines = (raw || "").replace(/\r\n/g, "\n").split("\n");
+    let lrcOffsetMs = 0;
+    const synced = [];
+    const plain = [];
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const offsetMatch = trimmed.match(LRC_OFFSET_REGEX);
+      if (offsetMatch) {
+        lrcOffsetMs = Number(offsetMatch[1]) || 0;
+        continue;
+      }
+      if (/^\[(ar|ti|al|au|by|re|ve|length):/i.test(trimmed)) {
+        continue;
+      }
+      const timestamps = [];
+      LRC_TIMESTAMP_REGEX.lastIndex = 0;
+      let m;
+      while ((m = LRC_TIMESTAMP_REGEX.exec(trimmed)) !== null) {
+        const mins = Number(m[1]);
+        const secs = Number(m[2]);
+        const fracRaw = m[3] || "0";
+        const fracMs = fracRaw.length === 1 ? Number(fracRaw) * 100 : fracRaw.length === 2 ? Number(fracRaw) * 10 : Number(fracRaw.slice(0, 3));
+        timestamps.push(mins * 6e4 + secs * 1e3 + fracMs);
+      }
+      const text = trimmed.replace(LRC_TIMESTAMP_REGEX, "").trim();
+      if (timestamps.length > 0) {
+        for (const ts of timestamps) {
+          synced.push({ startTimeMs: ts, words: text || "\u266A" });
+        }
+      } else if (text) {
+        plain.push({ startTimeMs: null, words: text });
+      }
+    }
+    if (synced.length > 0) {
+      synced.sort((a, b) => (a.startTimeMs ?? 0) - (b.startTimeMs ?? 0));
+      return {
+        syncType: "LINE_SYNCED",
+        lines: synced,
+        providerLabel,
+        offsetMs: lrcOffsetMs + extraOffsetMs
+      };
+    }
+    return {
+      syncType: "UNSYNCED",
+      lines: plain,
+      providerLabel,
+      offsetMs: 0
+    };
+  }
+  function parseJsonLyrics(raw, extraOffsetMs = 0, providerLabel = "Spotify") {
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw;
+    const root = obj.lyrics && typeof obj.lyrics === "object" ? obj.lyrics : obj;
+    const rawLines = Array.isArray(root.lines) ? root.lines : null;
+    if (!rawLines || rawLines.length === 0) return null;
+    const isSynced = root.syncType === "LINE_SYNCED";
+    const lines = [];
+    let hasValidTimes = false;
+    for (const item of rawLines) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      const words = typeof rec.words === "string" ? rec.words : typeof rec.text === "string" ? rec.text : "";
+      const rawMs = rec.startTimeMs ?? rec.start;
+      const ms = rawMs !== void 0 && rawMs !== null && rawMs !== "" ? Number(rawMs) : NaN;
+      if (isSynced && Number.isFinite(ms) && ms >= 0) {
+        hasValidTimes = true;
+        lines.push({ startTimeMs: ms, words });
+      } else {
+        lines.push({ startTimeMs: null, words });
+      }
+    }
+    if (lines.length === 0) return null;
+    return {
+      syncType: isSynced && hasValidTimes ? "LINE_SYNCED" : "UNSYNCED",
+      lines,
+      providerLabel,
+      offsetMs: isSynced && hasValidTimes ? extraOffsetMs : 0
+    };
+  }
+  function findActiveLyricIndex(doc, positionMs) {
+    if (!doc || doc.syncType !== "LINE_SYNCED" || doc.lines.length === 0) return -1;
+    const effectiveMs = positionMs + doc.offsetMs;
+    let active = -1;
+    for (let i = 0; i < doc.lines.length; i++) {
+      const start = doc.lines[i].startTimeMs;
+      if (start === null) continue;
+      if (effectiveMs >= start) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+  async function resolveLyricsForTrack(params) {
+    const baseOffset = (params.globalOffsetMs ?? 0) + (params.customLyrics?.offsetMs ?? 0);
+    if (params.customLyrics?.inlineText && params.customLyrics.inlineText.trim()) {
+      const fmt = params.customLyrics.format || "lrc";
+      if (fmt === "text") {
+        return {
+          syncType: "UNSYNCED",
+          lines: params.customLyrics.inlineText.split(/\r?\n/).map((w) => w.trim()).filter(Boolean).map((words) => ({ startTimeMs: null, words })),
+          providerLabel: "SpotifyLiberty (\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0439 \u0442\u0435\u043A\u0441\u0442)",
+          offsetMs: 0
+        };
+      }
+      return parseLrcText(params.customLyrics.inlineText, baseOffset, "SpotifyLiberty (\u0441\u0438\u043D\u0445\u0440. \u0441 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B\u043E\u043C)");
+    }
+    if (params.customLyrics?.url) {
+      try {
+        const resp = await fetch(params.customLyrics.url);
+        if (resp.ok) {
+          const fmt = params.customLyrics.format || (params.customLyrics.url.endsWith(".json") ? "json" : "lrc");
+          if (fmt === "json") {
+            const parsed = parseJsonLyrics(await resp.json(), baseOffset, "SpotifyLibertyDB (\u0441\u0438\u043D\u0445\u0440. \u0441 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B\u043E\u043C)");
+            if (parsed) return parsed;
+          } else {
+            const text = await resp.text();
+            if (fmt === "text") {
+              return {
+                syncType: "UNSYNCED",
+                lines: text.split(/\r?\n/).map((w) => w.trim()).filter(Boolean).map((words) => ({ startTimeMs: null, words })),
+                providerLabel: "SpotifyLibertyDB (\u0442\u0435\u043A\u0441\u0442 \u0431\u0435\u0437 \u0442\u0430\u0439\u043C\u043A\u043E\u0434\u043E\u0432)",
+                offsetMs: 0
+              };
+            }
+            return parseLrcText(text, baseOffset, "SpotifyLibertyDB (\u0441\u0438\u043D\u0445\u0440. \u0441 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B\u043E\u043C)");
+          }
+        }
+      } catch {
+      }
+    }
+    let lrclibPlainFallback = null;
+    if (params.title) {
+      try {
+        const q = encodeURIComponent(`${params.artist || ""} ${params.title}`.trim());
+        const resp = await fetch(`https://lrclib.net/api/search?q=${q}`);
+        if (resp.ok) {
+          const items = await resp.json();
+          if (Array.isArray(items) && items.length > 0) {
+            const durSec = params.durationSec && params.durationSec > 0 ? params.durationSec : null;
+            const matching = items.filter(
+              (x) => !durSec || !x.duration || Math.abs(x.duration - durSec) <= 6
+            );
+            const syncedHit = matching.find((x) => x.syncedLyrics && x.syncedLyrics.trim().length > 20);
+            if (syncedHit?.syncedLyrics) {
+              return parseLrcText(syncedHit.syncedLyrics, baseOffset, "LRCLIB (\u0441\u0438\u043D\u0445\u0440. \u0441 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B\u043E\u043C)");
+            }
+            const plainHit = matching.find((x) => x.plainLyrics && x.plainLyrics.trim().length > 20);
+            if (plainHit?.plainLyrics) {
+              lrclibPlainFallback = {
+                syncType: "UNSYNCED",
+                lines: plainHit.plainLyrics.split(/\r?\n/).map((w) => w.trim()).filter(Boolean).map((words) => ({ startTimeMs: null, words })),
+                providerLabel: "LRCLIB (\u0431\u0435\u0437 \u0442\u0430\u0439\u043C\u043A\u043E\u0434\u043E\u0432)",
+                offsetMs: 0
+              };
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    if (params.spotifyTrackId && typeof Spicetify !== "undefined" && Spicetify.CosmosAsync) {
+      try {
+        const spResp = await Spicetify.CosmosAsync.get(
+          `https://spclient.wg.spotify.com/color-lyrics/v2/track/${encodeURIComponent(params.spotifyTrackId)}?format=json&vocalRemoval=false&market=from_token`
+        );
+        const parsed = parseJsonLyrics(spResp, baseOffset, "Spotify (\u0441\u0438\u043D\u0445\u0440. \u0441 \u0437\u0430\u043C\u0435\u043D\u043E\u0439)");
+        if (parsed && parsed.syncType === "LINE_SYNCED") {
+          return parsed;
+        }
+        if (parsed && !lrclibPlainFallback) {
+          return parsed;
+        }
+      } catch {
+      }
+    }
+    return lrclibPlainFallback;
+  }
+
+  // src/spotify-liberty/ui/native-lyrics-bridge.ts
+  var INJECTED_WRAPPER_ID = "sl-native-lyrics-overlay";
+  var NativeLyricsBridge = class {
+    engine;
+    store;
+    unsubEngine = null;
+    unsubStore = null;
+    observer = null;
+    syncTimer = null;
+    loadGen = 0;
+    currentTrackKey = null;
+    currentDoc = null;
+    lastActiveIndex = -2;
+    hiddenNativeSiblings = [];
+    injectedEl = null;
+    userScrollPauseUntil = 0;
+    constructor(engine, store) {
+      this.engine = engine;
+      this.store = store;
+      this.unsubEngine = this.engine.subscribe((st) => this.handleEngineState(st));
+      this.unsubStore = this.store.subscribe(() => {
+        const st = this.engine.getState();
+        if (st.mode !== "idle") {
+          this.applyGlobalOffset();
+          this.syncHighlightAndScroll(st);
+        }
+      });
+      this.observer = new MutationObserver(() => {
+        const st = this.engine.getState();
+        if (st.mode !== "idle" && this.store.getSettings().enableSyncedLyrics) {
+          this.ensureMounted(st);
+        }
+      });
+      this.observer.observe(document.body, { childList: true, subtree: true });
+      this.syncTimer = window.setInterval(() => {
+        const st = this.engine.getState();
+        if (st.mode !== "idle" && this.store.getSettings().enableSyncedLyrics) {
+          this.ensureMounted(st);
+          this.syncHighlightAndScroll(st);
+        }
+      }, 100);
+    }
+    getActiveLyricsInfo() {
+      return {
+        loaded: this.currentDoc !== null,
+        syncType: this.currentDoc?.syncType ?? null,
+        provider: this.currentDoc?.providerLabel ?? null,
+        lineCount: this.currentDoc?.lines.length ?? 0,
+        activeLineIndex: this.lastActiveIndex,
+        mountedInNativeView: Boolean(this.injectedEl && document.contains(this.injectedEl))
+      };
+    }
+    applyGlobalOffset() {
+      if (!this.currentDoc || this.currentDoc.syncType !== "LINE_SYNCED") return;
+      const st = this.engine.getState();
+      const trackOffset = st.activeRecord?.lyrics?.offsetMs ?? 0;
+      const globalOffset = this.store.getSettings().lyricsOffsetMs || 0;
+      this.currentDoc.offsetMs = trackOffset + globalOffset;
+    }
+    handleEngineState(st) {
+      if (st.mode === "idle" || !st.activeRecord || !this.store.getSettings().enableSyncedLyrics) {
+        this.currentTrackKey = null;
+        this.currentDoc = null;
+        this.lastActiveIndex = -2;
+        this.unmountAndRestoreNative();
+        return;
+      }
+      const trackKey = `${st.activeRecord.id}:${st.replacedSpotifyId || ""}`;
+      if (trackKey !== this.currentTrackKey) {
+        this.currentTrackKey = trackKey;
+        this.currentDoc = null;
+        this.lastActiveIndex = -2;
+        void this.loadLyricsForActive(st);
+      } else {
+        this.ensureMounted(st);
+        this.syncHighlightAndScroll(st);
+      }
+    }
+    async loadLyricsForActive(st) {
+      const rec = st.activeRecord;
+      if (!rec) return;
+      const gen = ++this.loadGen;
+      const globalOffsetMs = this.store.getSettings().lyricsOffsetMs || 0;
+      const doc = await resolveLyricsForTrack({
+        spotifyTrackId: st.replacedSpotifyId ?? rec.spotifyTrackId,
+        title: rec.title,
+        artist: rec.artist,
+        durationSec: st.durationSec > 0 ? st.durationSec : rec.durationMs ? rec.durationMs / 1e3 : null,
+        customLyrics: rec.lyrics,
+        globalOffsetMs
+      });
+      if (gen !== this.loadGen) return;
+      if (this.engine.getState().mode === "idle") return;
+      this.currentDoc = doc;
+      this.lastActiveIndex = -2;
+      this.rebuildInjectedList();
+      this.ensureMounted(this.engine.getState());
+      this.syncHighlightAndScroll(this.engine.getState());
+    }
+    findNativeLyricsHost() {
+      const existingLine = document.querySelector(".lyrics-lyricsContent-text");
+      if (existingLine) {
+        const lineRow = existingLine.parentElement;
+        const listContainer = lineRow?.parentElement;
+        if (listContainer && listContainer.id !== INJECTED_WRAPPER_ID) {
+          return listContainer;
+        }
+      }
+      const contentWrapper = document.querySelector(
+        '.lyrics-lyrics-contentWrapper, [data-testid="lyrics-page"], main [class*="lyrics-lyrics-container"]'
+      );
+      return contentWrapper;
+    }
+    ensureMounted(st) {
+      if (!this.currentDoc || st.mode === "idle") return;
+      if (this.injectedEl && document.contains(this.injectedEl)) return;
+      const host = this.findNativeLyricsHost();
+      if (!host) return;
+      this.unmountAndRestoreNative();
+      const siblings = Array.from(host.children).filter(
+        (el) => el instanceof HTMLElement && el.id !== INJECTED_WRAPPER_ID
+      );
+      this.hiddenNativeSiblings = siblings;
+      for (const sib of siblings) {
+        sib.setAttribute("data-sl-prev-display", sib.style.display || "");
+        sib.style.display = "none";
+      }
+      if (!this.injectedEl) {
+        this.rebuildInjectedList();
+      }
+      if (this.injectedEl) {
+        host.appendChild(this.injectedEl);
+        this.lastActiveIndex = -2;
+        this.syncHighlightAndScroll(st);
+      }
+    }
+    rebuildInjectedList() {
+      if (!this.currentDoc) {
+        this.injectedEl?.remove();
+        this.injectedEl = null;
+        return;
+      }
+      const wrap = document.createElement("div");
+      wrap.id = INJECTED_WRAPPER_ID;
+      wrap.className = "sl-lyrics-container";
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", "\u0422\u0435\u043A\u0441\u0442 \u043F\u0435\u0441\u043D\u0438 (\u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u0441\u043E SpotifyLiberty)");
+      wrap.addEventListener(
+        "wheel",
+        () => {
+          this.userScrollPauseUntil = Date.now() + 3e3;
+        },
+        { passive: true }
+      );
+      const isSynced = this.currentDoc.syncType === "LINE_SYNCED";
+      this.currentDoc.lines.forEach((line, idx) => {
+        const row = document.createElement("div");
+        row.className = isSynced ? "sl-lyric-line sl-lyric-upcoming" : "sl-lyric-line sl-lyric-unsynced";
+        row.setAttribute("data-sl-lyric-idx", String(idx));
+        row.setAttribute("dir", "auto");
+        row.textContent = line.words || "\u266A";
+        if (isSynced && line.startTimeMs !== null) {
+          row.setAttribute("role", "button");
+          row.setAttribute("tabindex", "0");
+          const seekToLine = () => {
+            const offset = this.currentDoc?.offsetMs ?? 0;
+            const targetSec = Math.max(0, (line.startTimeMs - offset) / 1e3);
+            this.userScrollPauseUntil = 0;
+            this.engine.seek(targetSec);
+            this.syncHighlightAndScroll(this.engine.getState());
+          };
+          row.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            seekToLine();
+          });
+          row.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              seekToLine();
+            }
+          });
+        }
+        wrap.appendChild(row);
+      });
+      const footer = document.createElement("div");
+      footer.className = "sl-lyrics-footer";
+      footer.textContent = isSynced ? `\u0422\u0435\u043A\u0441\u0442: ${this.currentDoc.providerLabel} \u2022 \u041D\u0430\u0436\u043C\u0438\u0442\u0435 \u043D\u0430 \u0441\u0442\u0440\u043E\u043A\u0443 \u0434\u043B\u044F \u043F\u0435\u0440\u0435\u0445\u043E\u0434\u0430` : `\u0422\u0435\u043A\u0441\u0442: ${this.currentDoc.providerLabel} \u2022 \u0411\u0435\u0437 \u0442\u0430\u0439\u043C\u043A\u043E\u0434\u043E\u0432`;
+      wrap.appendChild(footer);
+      if (this.injectedEl && this.injectedEl.parentElement) {
+        this.injectedEl.parentElement.replaceChild(wrap, this.injectedEl);
+      }
+      this.injectedEl = wrap;
+    }
+    syncHighlightAndScroll(st) {
+      if (!this.currentDoc || !this.injectedEl || this.currentDoc.syncType !== "LINE_SYNCED") return;
+      const posMs = st.currentTimeSec * 1e3;
+      const activeIdx = findActiveLyricIndex(this.currentDoc, posMs);
+      if (activeIdx === this.lastActiveIndex) return;
+      this.lastActiveIndex = activeIdx;
+      const rows = this.injectedEl.querySelectorAll("[data-sl-lyric-idx]");
+      let activeEl = null;
+      rows.forEach((row, i) => {
+        row.classList.remove("sl-lyric-passed", "sl-lyric-active", "sl-lyric-upcoming");
+        if (activeIdx >= 0 && i < activeIdx) {
+          row.classList.add("sl-lyric-passed");
+        } else if (i === activeIdx) {
+          row.classList.add("sl-lyric-active");
+          activeEl = row;
+        } else {
+          row.classList.add("sl-lyric-upcoming");
+        }
+      });
+      if (activeEl && document.visibilityState === "visible" && Date.now() >= this.userScrollPauseUntil) {
+        const reducedMotion = this.store.getSettings().appearance.disableAllEffects || !this.store.getSettings().appearance.smoothTransitions || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        activeEl.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "center"
+        });
+      }
+    }
+    unmountAndRestoreNative() {
+      if (this.injectedEl) {
+        this.injectedEl.remove();
+        this.injectedEl = null;
+      }
+      for (const sib of this.hiddenNativeSiblings) {
+        if (document.contains(sib)) {
+          const prev = sib.getAttribute("data-sl-prev-display") ?? "";
+          sib.style.display = prev;
+          sib.removeAttribute("data-sl-prev-display");
+        }
+      }
+      this.hiddenNativeSiblings = [];
+    }
+    destroy() {
+      this.unsubEngine?.();
+      this.unsubStore?.();
+      this.observer?.disconnect();
+      if (this.syncTimer !== null) {
+        window.clearInterval(this.syncTimer);
+        this.syncTimer = null;
+      }
+      this.unmountAndRestoreNative();
+    }
+  };
 
   // src/spotify-liberty/ui/native-playbar-bridge.ts
   function formatTimeSec(sec) {
@@ -2867,61 +4117,20 @@
       }
     }
   }
-  async function verifyTrackRecordAgainstSpotify(record, spotifyClient, yandexClient, signal) {
+  async function verifyTrackRecordAgainstSpotify(record, spotifyClient, signal) {
     const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
-    let sourceMeta = buildSourceMetaFromRecord(record);
-    let enrichedTitle;
-    let enrichedArtist;
-    let enrichedAlbum;
-    let enrichedDurationMs;
-    let enrichedIsrc;
-    if (record.yandexTrackId && yandexClient && (!hasSufficientSourceMeta(sourceMeta) || !sourceMeta.durationMs || !sourceMeta.album)) {
-      try {
-        const ymMeta = await withRetries(
-          () => yandexClient.getTrackMeta(record.yandexTrackId, signal),
-          signal,
-          1
-        );
-        if (ymMeta && ymMeta.title) {
-          sourceMeta = {
-            title: hasSufficientSourceMeta(sourceMeta) ? sourceMeta.title : ymMeta.title,
-            artists: sourceMeta.artists.length > 0 ? sourceMeta.artists : ymMeta.artists,
-            album: sourceMeta.album || ymMeta.album,
-            durationMs: sourceMeta.durationMs || ymMeta.durationMs,
-            isrc: sourceMeta.isrc || ymMeta.isrc,
-            version: sourceMeta.version || ymMeta.version,
-            explicit: sourceMeta.explicit ?? ymMeta.explicit
-          };
-          if (/^Яндекс ID\s+\d+$/i.test(record.title) || !record.title.trim()) {
-            enrichedTitle = ymMeta.title;
-          }
-          if (!record.artist.trim() && ymMeta.artists.length > 0) {
-            enrichedArtist = ymMeta.artists.join(", ");
-          }
-          if (!record.album && ymMeta.album) enrichedAlbum = ymMeta.album;
-          if (!record.durationMs && ymMeta.durationMs) enrichedDurationMs = ymMeta.durationMs;
-          if (!record.isrc && ymMeta.isrc) enrichedIsrc = ymMeta.isrc;
-        }
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") throw err;
-      }
-    }
-    if (record.spotifyTrackId && (isYandexTrackId(record.spotifyTrackId) || record.yandexTrackId && record.spotifyTrackId === record.yandexTrackId || !parseSpotifyTrackInput(record.spotifyTrackId))) {
+    const sourceMeta = buildSourceMetaFromRecord(record);
+    if (record.spotifyTrackId && (isYandexTrackId(record.spotifyTrackId) || !parseSpotifyTrackInput(record.spotifyTrackId))) {
       return {
         spotifyTrackId: null,
         spotifyUri: null,
         spotifyMatchStatus: "mismatch",
-        spotifyMatchReason: "\u0412 \u043F\u043E\u043B\u0435 Spotify Track ID \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u043D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0438\u043B\u0438 \u042F\u043D\u0434\u0435\u043A\u0441 ID \u2014 \u043F\u043E\u043B\u0435 \u043E\u0447\u0438\u0449\u0435\u043D\u043E, \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0441\u043E\u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0438\u0435.",
+        spotifyMatchReason: "\u0412 \u043F\u043E\u043B\u0435 Spotify Track ID \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D \u043D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0438\u043B\u0438 \u0441\u0442\u043E\u0440\u043E\u043D\u043D\u0438\u0439 \u0447\u0438\u0441\u043B\u043E\u0432\u043E\u0439 ID \u2014 \u043F\u043E\u043B\u0435 \u043E\u0447\u0438\u0449\u0435\u043D\u043E, \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0441\u043E\u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0438\u0435.",
         spotifyMatchCheckedAt: checkedAt,
         spotifyMatchManuallyConfirmed: false,
         spotifyMatchCandidates: [],
         sourceMeta,
-        spotifyMeta: null,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc
+        spotifyMeta: null
       };
     }
     if (record.spotifyTrackId) {
@@ -2940,12 +4149,7 @@
             spotifyMatchManuallyConfirmed: false,
             spotifyMatchCandidates: [],
             sourceMeta,
-            spotifyMeta: null,
-            enrichedTitle,
-            enrichedArtist,
-            enrichedAlbum,
-            enrichedDurationMs,
-            enrichedIsrc
+            spotifyMeta: null
           };
         }
         if (!hasSufficientSourceMeta(sourceMeta)) {
@@ -2958,12 +4162,7 @@
             spotifyMatchManuallyConfirmed: record.spotifyMatchManuallyConfirmed,
             spotifyMatchCandidates: [],
             sourceMeta,
-            spotifyMeta: existingSpotify,
-            enrichedTitle,
-            enrichedArtist,
-            enrichedAlbum,
-            enrichedDurationMs,
-            enrichedIsrc
+            spotifyMeta: existingSpotify
           };
         }
         const evalRes = evaluateSpotifyCandidate(sourceMeta, existingSpotify);
@@ -2978,12 +4177,7 @@
             spotifyMatchManuallyConfirmed: record.spotifyMatchManuallyConfirmed,
             spotifyMatchCandidates: [evalRes],
             sourceMeta,
-            spotifyMeta: existingSpotify,
-            enrichedTitle,
-            enrichedArtist,
-            enrichedAlbum,
-            enrichedDurationMs,
-            enrichedIsrc
+            spotifyMeta: existingSpotify
           };
         }
         if (record.spotifyMatchManuallyConfirmed) {
@@ -2996,12 +4190,7 @@
             spotifyMatchManuallyConfirmed: true,
             spotifyMatchCandidates: [evalRes],
             sourceMeta,
-            spotifyMeta: existingSpotify,
-            enrichedTitle,
-            enrichedArtist,
-            enrichedAlbum,
-            enrichedDurationMs,
-            enrichedIsrc
+            spotifyMeta: existingSpotify
           };
         }
         const searchCandidates = await searchAndRankCandidates(sourceMeta, spotifyClient, signal);
@@ -3014,12 +4203,7 @@
           spotifyMatchManuallyConfirmed: false,
           spotifyMatchCandidates: searchCandidates,
           sourceMeta,
-          spotifyMeta: existingSpotify,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc
+          spotifyMeta: existingSpotify
         };
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") throw err;
@@ -3032,12 +4216,7 @@
           spotifyMatchManuallyConfirmed: record.spotifyMatchManuallyConfirmed,
           spotifyMatchCandidates: record.spotifyMatchCandidates,
           sourceMeta,
-          spotifyMeta: record.spotifyMeta,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc
+          spotifyMeta: record.spotifyMeta
         };
       }
     }
@@ -3051,12 +4230,7 @@
         spotifyMatchManuallyConfirmed: false,
         spotifyMatchCandidates: [],
         sourceMeta,
-        spotifyMeta: null,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc
+        spotifyMeta: null
       };
     }
     try {
@@ -3071,12 +4245,7 @@
           spotifyMatchManuallyConfirmed: false,
           spotifyMatchCandidates: [],
           sourceMeta,
-          spotifyMeta: null,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc
+          spotifyMeta: null
         };
       }
       const top = ranked[0];
@@ -3093,12 +4262,7 @@
           spotifyMatchManuallyConfirmed: false,
           spotifyMatchCandidates: ranked,
           sourceMeta,
-          spotifyMeta: top.track,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc
+          spotifyMeta: top.track
         };
       }
       const ambiguityReason = top.versionConflict ? `\u041D\u0430\u0439\u0434\u0435\u043D\u044B \u043A\u0430\u043D\u0434\u0438\u0434\u0430\u0442\u044B, \u043D\u043E \u0435\u0441\u0442\u044C \u043A\u043E\u043D\u0444\u043B\u0438\u043A\u0442 \u0432\u0435\u0440\u0441\u0438\u0439 (${top.reason}). \u0422\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0440\u0443\u0447\u043D\u043E\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435.` : second && scoreGap < 0.08 ? `\u041D\u0430\u0439\u0434\u0435\u043D\u043E \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u043E \u0431\u043B\u0438\u0437\u043A\u0438\u0445 \u043A\u0430\u043D\u0434\u0438\u0434\u0430\u0442\u043E\u0432 \u0432 Spotify (${Math.round(top.score * 100)}% vs ${Math.round(second.score * 100)}%). \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043D\u0443\u0436\u043D\u0443\u044E \u0432\u0435\u0440\u0441\u0438\u044E \u0432\u0440\u0443\u0447\u043D\u0443\u044E.` : `\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u0430\u044F \u0443\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0441\u0442\u044C \u0430\u0432\u0442\u043E\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F (${Math.round(top.score * 100)}%: ${top.reason}). \u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u043A\u0430\u043D\u0434\u0438\u0434\u0430\u0442\u0430 \u0432\u0440\u0443\u0447\u043D\u0443\u044E.`;
@@ -3111,12 +4275,7 @@
         spotifyMatchManuallyConfirmed: false,
         spotifyMatchCandidates: ranked,
         sourceMeta,
-        spotifyMeta: null,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc
+        spotifyMeta: null
       };
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") throw err;
@@ -3129,12 +4288,7 @@
         spotifyMatchManuallyConfirmed: false,
         spotifyMatchCandidates: [],
         sourceMeta,
-        spotifyMeta: null,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc
+        spotifyMeta: null
       };
     }
   }
@@ -3311,44 +4465,8 @@
       }
     }
   };
-  var PublicYandexMetadataClient = class {
-    async getTrackMeta(yandexTrackId, signal) {
-      const resp = await fetch(`https://api.music.yandex.net/tracks/${encodeURIComponent(yandexTrackId)}`, {
-        signal
-      });
-      if (resp.status === 429) {
-        const retrySec = Number(resp.headers.get("retry-after") || "3");
-        throw new RateLimitError("\u041E\u0433\u0440\u0430\u043D\u0438\u0447\u0435\u043D\u0438\u0435 \u0437\u0430\u043F\u0440\u043E\u0441\u043E\u0432 \u042F\u043D\u0434\u0435\u043A\u0441 \u041C\u0443\u0437\u044B\u043A\u0438 (429)", retrySec * 1e3);
-      }
-      if (!resp.ok) return null;
-      const data = await resp.json();
-      const t = data?.result?.[0];
-      if (!t || typeof t.title !== "string") return null;
-      const artists = Array.isArray(t.artists) ? t.artists.map((a) => String(a.name || "")).filter(Boolean) : [];
-      const albums = Array.isArray(t.albums) ? t.albums : [];
-      const firstAlbum = albums[0] && typeof albums[0] === "object" ? albums[0] : null;
-      return {
-        title: t.title,
-        artists,
-        album: firstAlbum?.title ? String(firstAlbum.title) : null,
-        durationMs: typeof t.durationMs === "number" ? t.durationMs : null,
-        isrc: typeof t.isrc === "string" ? t.isrc : null,
-        version: typeof t.version === "string" ? t.version : null,
-        explicit: t.contentWarning === "explicit" ? true : null
-      };
-    }
-  };
 
   // src/spotify-liberty/ui/panel.ts
-  var KNOWN_YM_SAMPLES = {
-    "48591491": { title: "\u0427\u041F", artist: "\u0411\u0430\u0441\u0442\u0430, GUF", album: "\u0411\u0430\u0441\u0442\u0430 / \u0413\u0443\u0444", durationMs: 315170, version: "\u041E\u0440\u0438\u0433\u0438\u043D\u0430\u043B" },
-    "48592076": { title: "\u0410\u043B\u0435, \u044D\u0442\u043E \u041F\u0430\u043A\u0438\u0441\u0442\u0430\u043D", artist: "\u0410\u041A-47", version: "YM Liberty" },
-    "48592086": { title: "\u041A\u0440\u0443\u0433\u043E\u043C \u0442\u043E\u043D\u0438\u0440\u043E\u0432\u0430\u043D", artist: "\u0410\u041A-47", version: "YM Liberty" },
-    "63607783": { title: "\u0415\u0441\u043B\u0438 \u0447\u0451", artist: "4\u041A", version: "YM Liberty" },
-    "63607788": { title: "\u041C\u0438\u043B\u0438\u0446\u0438\u044F", artist: "4\u041A", version: "YM Liberty" },
-    "83215345": { title: "\u0425\u043E\u043B\u043E\u0434\u043D\u043E\u0435 \u043E\u0440\u0443\u0436\u0438\u0435", artist: "Sqwore, rizza", version: "YM Liberty" },
-    "97345805": { title: "\u0425\u043E\u043B\u043E\u0434\u043D\u043E\u0435 \u043E\u0440\u0443\u0436\u0438\u0435 (Remix)", artist: "Sqwore, TREEPSIDE", version: "YM Liberty" }
-  };
   function statusLabel(status) {
     switch (status) {
       case "verified":
@@ -3376,7 +4494,6 @@
     return {
       editingId: null,
       spotifyInput: presetSpotifyUri || "",
-      yandexTrackId: "",
       title: "",
       artist: "",
       album: "",
@@ -3385,6 +4502,9 @@
       coverUrl: "",
       sourceType: "local_handle",
       audioUrl: "",
+      lyricsUrl: "",
+      lyricsFormat: "lrc",
+      lyricsOffsetMs: "0",
       mediaKey: null,
       fileName: null,
       mimeType: null,
@@ -3398,7 +4518,6 @@
     return {
       editingId: r.id,
       spotifyInput: r.spotifyUri || r.spotifyTrackId || "",
-      yandexTrackId: r.yandexTrackId || "",
       title: r.title,
       artist: r.artist,
       album: r.album || "",
@@ -3407,6 +4526,9 @@
       coverUrl: r.coverUrl || "",
       sourceType: r.sourceType,
       audioUrl: r.audioUrl || "",
+      lyricsUrl: r.lyrics?.url || "",
+      lyricsFormat: r.lyrics?.format || "lrc",
+      lyricsOffsetMs: String(r.lyrics?.offsetMs ?? 0),
       mediaKey: r.mediaKey,
       fileName: r.fileName,
       mimeType: r.mimeType,
@@ -3420,7 +4542,6 @@
     store;
     engine;
     spotifyCatalog = new SpicetifyCatalogClient();
-    yandexMeta = new PublicYandexMetadataClient();
     overlay = null;
     activeTab = "replacements";
     searchQuery = "";
@@ -3430,7 +4551,6 @@
     busy = false;
     batchAbort = null;
     batchProgress = null;
-    ymFilterInput = "";
     unsubStore = null;
     unsubEngine = null;
     keyHandler = null;
@@ -3457,7 +4577,7 @@
         this.overlay.className = "sl-overlay";
         this.overlay.setAttribute("role", "dialog");
         this.overlay.setAttribute("aria-modal", "true");
-        this.overlay.setAttribute("aria-label", "SpotifyLiberty \u2014 \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0437\u0430\u043C\u0435\u043D\u0430\u043C\u0438 \u0438 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u043E\u0439");
+        this.overlay.setAttribute("aria-label", "SpotifyLiberty \u2014 \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0437\u0430\u043C\u0435\u043D\u0430\u043C\u0438, \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u0435\u043C \u0438 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u043E\u0439");
         this.overlay.addEventListener("click", (e) => {
           if (e.target === this.overlay) this.close();
         });
@@ -3478,7 +4598,7 @@
           if (!this.draft) this.render();
         });
         this.unsubEngine = this.engine.subscribe(() => {
-          if (!this.draft) this.render();
+          if (!this.draft && this.activeTab !== "appearance") this.render();
         });
       }
       this.render();
@@ -3504,11 +4624,11 @@
       this.statusMessage = { ok: true, text: `\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 Spotify ID \u0434\u043B\u044F \xAB${rec.title}\xBB\u2026` };
       this.render();
       try {
-        const res = await verifyTrackRecordAgainstSpotify(rec, this.spotifyCatalog, this.yandexMeta);
+        const res = await verifyTrackRecordAgainstSpotify(rec, this.spotifyCatalog);
         this.store.applyVerificationResult(rec.id, res);
         this.statusMessage = {
           ok: res.spotifyMatchStatus === "verified",
-          text: `${res.enrichedTitle || rec.title}: ${res.spotifyMatchReason}`
+          text: `${rec.title}: ${res.spotifyMatchReason}`
         };
         if (res.spotifyMatchStatus === "verified") {
           const snap = readSpicetifyTrackSnapshot();
@@ -3537,7 +4657,7 @@
         cancelled: false
       };
       if (targets.length === 0) {
-        this.statusMessage = { ok: true, text: "\u041D\u0435\u0442 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 \u0434\u043B\u044F \u043F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438." };
+        this.statusMessage = { ok: true, text: "\u041D\u0435\u0442 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0445 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 \u0434\u043B\u044F \u043F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438." };
         this.render();
         return stats;
       }
@@ -3558,12 +4678,7 @@
           this.batchProgress = `${stats.processed + 1} / ${targets.length}: ${fresh.title}`;
           this.render();
           try {
-            const res = await verifyTrackRecordAgainstSpotify(
-              fresh,
-              this.spotifyCatalog,
-              this.yandexMeta,
-              abort.signal
-            );
+            const res = await verifyTrackRecordAgainstSpotify(fresh, this.spotifyCatalog, abort.signal);
             this.store.applyVerificationResult(fresh.id, res);
             stats.processed++;
             if (res.spotifyMatchStatus === "verified") stats.verified++;
@@ -3611,7 +4726,7 @@
       const settings = this.store.getSettings();
       const badge = document.createElement("span");
       badge.className = settings.globalReplacementsEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
-      badge.textContent = engState.mode === "replacement" ? "\u0417\u0430\u043C\u0435\u043D\u0430 \u0438\u0433\u0440\u0430\u0435\u0442" : engState.mode === "library" ? "\u0418\u0433\u0440\u0430\u0435\u0442 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430" : settings.globalReplacementsEnabled ? "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u043A\u043B." : "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u044B\u043A\u043B.";
+      badge.textContent = engState.mode === "replacement" ? `\u0417\u0430\u043C\u0435\u043D\u0430 \u0438\u0433\u0440\u0430\u0435\u0442${engState.activeQuality ? ` \u2022 ${engState.activeQuality.variant.label}` : ""}` : engState.mode === "library" ? "\u0418\u0433\u0440\u0430\u0435\u0442 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430" : settings.globalReplacementsEnabled ? "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u043A\u043B." : "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u044B\u043A\u043B.";
       titleGroup.appendChild(badge);
       header.appendChild(titleGroup);
       const closeBtn = document.createElement("button");
@@ -3631,6 +4746,7 @@
           label: `\u0417\u0430\u043C\u0435\u043D\u044B (${this.store.getReplacements().length + this.store.getRemoteDb().getState().activeCount})`
         },
         { id: "library", label: `\u041B\u0438\u0447\u043D\u0430\u044F \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430 (${this.store.getLibraryTracks().length})` },
+        { id: "appearance", label: "\u041E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u0435" },
         { id: "import_export", label: "\u0418\u043C\u043F\u043E\u0440\u0442 / \u042D\u043A\u0441\u043F\u043E\u0440\u0442" },
         { id: "settings", label: "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438" }
       ];
@@ -3700,6 +4816,8 @@
         this.renderReplacementsTab(body);
       } else if (this.activeTab === "library") {
         this.renderLibraryTab(body);
+      } else if (this.activeTab === "appearance") {
+        this.renderAppearanceTab(body);
       } else if (this.activeTab === "import_export") {
         this.renderImportExportTab(body);
       } else {
@@ -3723,16 +4841,14 @@
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = settings.globalReplacementsEnabled;
-      cb.onchange = () => {
-        this.store.updateSettings({ globalReplacementsEnabled: cb.checked });
-      };
+      cb.onchange = () => this.store.updateSettings({ globalReplacementsEnabled: cb.checked });
       globalSwitch.appendChild(cb);
       globalSwitch.appendChild(document.createTextNode("\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430"));
       toolbar.appendChild(globalSwitch);
       const search = document.createElement("input");
       search.type = "search";
       search.className = "sl-input sl-input-grow";
-      search.placeholder = "\u041F\u043E\u0438\u0441\u043A \u043F\u043E \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044E, \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044E, Spotify \u0438\u043B\u0438 \u042F\u043D\u0434\u0435\u043A\u0441 ID\u2026";
+      search.placeholder = "\u041F\u043E\u0438\u0441\u043A \u043F\u043E \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044E, \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044E \u0438\u043B\u0438 Spotify Track ID\u2026";
       search.value = this.searchQuery;
       search.setAttribute("data-sl-focus", "search-replacements");
       search.oninput = () => {
@@ -3744,10 +4860,8 @@
       recheckAllBtn.type = "button";
       recheckAllBtn.className = "sl-btn";
       recheckAllBtn.disabled = this.busy;
-      recheckAllBtn.textContent = "\u041F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C Spotify ID (\u0432\u0441\u044F \u0431\u0430\u0437\u0430)";
-      recheckAllBtn.onclick = () => {
-        void this.recheckAllRecords();
-      };
+      recheckAllBtn.textContent = "\u041F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C Spotify ID";
+      recheckAllBtn.onclick = () => void this.recheckAllRecords();
       toolbar.appendChild(recheckAllBtn);
       const addBtn = document.createElement("button");
       addBtn.type = "button";
@@ -3788,7 +4902,7 @@
       remoteInfo.style.gap = "2px";
       const remoteHead = document.createElement("strong");
       remoteHead.style.fontSize = "13px";
-      remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} \u2022 \u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0445 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0437\u0430\u043C\u0435\u043D: ${remoteState.activeCount}`;
+      remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} \u2022 \u041F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 Spotify-\u0437\u0430\u043C\u0435\u043D: ${remoteState.activeCount}`;
       remoteInfo.appendChild(remoteHead);
       const remoteSub = document.createElement("div");
       remoteSub.className = "sl-hint";
@@ -3823,6 +4937,35 @@
       remoteRow.appendChild(refreshDbBtn);
       remoteCard.appendChild(remoteRow);
       body.appendChild(remoteCard);
+      if (engState.mode === "replacement" && engState.activeQuality) {
+        const qCard = document.createElement("div");
+        qCard.className = "sl-card";
+        const qRow = document.createElement("div");
+        qRow.className = "sl-toolbar";
+        qRow.style.justifyContent = "space-between";
+        const qText = document.createElement("div");
+        qText.className = "sl-hint";
+        qText.textContent = `\u0421\u0435\u0439\u0447\u0430\u0441 \u0438\u0433\u0440\u0430\u0435\u0442: ${engState.activeRecord?.title || ""} \u2022 \u0424\u0430\u043A\u0442\u0438\u0447\u0435\u0441\u043A\u043E\u0435 \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u043E: ${engState.activeQuality.variant.label} (${engState.activeQuality.reason})`;
+        qRow.appendChild(qText);
+        const qSel = document.createElement("select");
+        qSel.className = "sl-select";
+        qSel.setAttribute("aria-label", "\u041A\u0430\u0447\u0435\u0441\u0442\u0432\u043E \u0442\u0435\u043A\u0443\u0449\u0435\u0433\u043E \u0442\u0440\u0435\u043A\u0430");
+        for (const key of ["auto", "lossless", "high", "standard", "low"]) {
+          const opt = document.createElement("option");
+          opt.value = key;
+          opt.textContent = QUALITY_LABELS[key];
+          opt.selected = settings.preferredAudioQuality === key;
+          qSel.appendChild(opt);
+        }
+        qSel.onchange = () => {
+          const nextPref = qSel.value;
+          this.store.updateSettings({ preferredAudioQuality: nextPref });
+          void this.engine.switchQuality(nextPref);
+        };
+        qRow.appendChild(qSel);
+        qCard.appendChild(qRow);
+        body.appendChild(qCard);
+      }
       if (engState.suggestions.length > 0 && engState.currentSpotifyMeta?.spotifyTrackId) {
         const card = document.createElement("div");
         card.className = "sl-card";
@@ -3861,14 +5004,14 @@
       const q = this.searchQuery.trim().toLowerCase();
       const localList = this.store.getReplacements().filter((r) => {
         if (!q) return true;
-        return r.title.toLowerCase().includes(q) || r.artist.toLowerCase().includes(q) || r.spotifyTrackId && r.spotifyTrackId.toLowerCase().includes(q) || r.yandexTrackId && r.yandexTrackId.toLowerCase().includes(q);
+        return r.title.toLowerCase().includes(q) || r.artist.toLowerCase().includes(q) || r.spotifyTrackId && r.spotifyTrackId.toLowerCase().includes(q);
       });
       const localSpIds = new Set(
         this.store.getTracks().map((t) => t.spotifyTrackId).filter((x) => Boolean(x))
       );
       const remoteList = this.store.getRemoteDb().getAllEntries().filter((e) => !localSpIds.has(e.spotifyTrackId)).filter((e) => {
         if (!q) return true;
-        return e.title.toLowerCase().includes(q) || e.artists.join(", ").toLowerCase().includes(q) || e.spotifyTrackId.toLowerCase().includes(q) || e.yandexTrackId && e.yandexTrackId.toLowerCase().includes(q);
+        return e.title.toLowerCase().includes(q) || e.artists.join(", ").toLowerCase().includes(q) || e.spotifyTrackId.toLowerCase().includes(q);
       });
       if (localList.length === 0 && remoteList.length === 0) {
         const empty = document.createElement("div");
@@ -3908,10 +5051,10 @@
         b2.textContent = `Spotify: ${entry.spotifyTrackId.slice(0, 8)}\u2026`;
         b2.title = entry.spotifyUri;
         meta.appendChild(b2);
-        if (entry.yandexTrackId) {
+        if (entry.sources.length > 0) {
           const b3 = document.createElement("span");
           b3.className = "sl-badge sl-badge-muted";
-          b3.textContent = `YM: ${entry.yandexTrackId}`;
+          b3.textContent = entry.sources[0].label;
           meta.appendChild(b3);
         }
         info.appendChild(meta);
@@ -3926,7 +5069,6 @@
         disableBtn.onclick = () => {
           this.store.addTrack({
             spotifyTrackId: entry.spotifyTrackId,
-            yandexTrackId: entry.yandexTrackId,
             spotifyMatchStatus: "verified",
             spotifyMatchReason: "\u041E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u043E \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u043C (\u043F\u0440\u0438\u043E\u0440\u0438\u0442\u0435\u0442 \u043D\u0430\u0434 SpotifyLibertyDB).",
             spotifyMatchManuallyConfirmed: true,
@@ -3938,12 +5080,14 @@
             durationMs: entry.durationMs,
             sourceType: "https_url",
             audioUrl: entry.audioUrl,
+            sources: entry.sources,
+            lyrics: entry.lyrics,
             mediaKey: null,
             fileName: null,
             mimeType: null,
             inLibrary: false,
             replacementEnabled: false,
-            origin: "ym-liberty-db",
+            origin: "spotify-liberty-db",
             originUrl: entry.audioUrl
           });
         };
@@ -4003,7 +5147,6 @@
         if (!picked) return;
         this.store.addTrack({
           spotifyTrackId: null,
-          yandexTrackId: null,
           title: picked.title,
           artist: picked.artist,
           version: "",
@@ -4050,59 +5193,10 @@
         playAllBtn.type = "button";
         playAllBtn.className = "sl-btn";
         playAllBtn.textContent = "\u25B6 \u0418\u0433\u0440\u0430\u0442\u044C \u0432\u0441\u0435";
-        playAllBtn.onclick = () => {
-          void this.engine.playLibraryTracks(list, 0);
-        };
+        playAllBtn.onclick = () => void this.engine.playLibraryTracks(list, 0);
         toolbar.appendChild(playAllBtn);
       }
       body.appendChild(toolbar);
-      const remoteState = this.store.getRemoteDb().getState();
-      const remoteCard = document.createElement("div");
-      remoteCard.className = "sl-card";
-      const remoteRow = document.createElement("div");
-      remoteRow.className = "sl-toolbar";
-      remoteRow.style.justifyContent = "space-between";
-      const remoteInfo = document.createElement("div");
-      remoteInfo.style.display = "flex";
-      remoteInfo.style.flexDirection = "column";
-      remoteInfo.style.gap = "2px";
-      const remoteHead = document.createElement("strong");
-      remoteHead.style.fontSize = "13px";
-      remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} \u2022 \u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0445 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0437\u0430\u043C\u0435\u043D: ${remoteState.activeCount}`;
-      remoteInfo.appendChild(remoteHead);
-      const remoteSub = document.createElement("div");
-      remoteSub.className = "sl-hint";
-      const updatedStr = remoteState.fetchedAt ? new Date(remoteState.fetchedAt).toLocaleString("ru-RU") : "\u0435\u0449\u0451 \u043D\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0430\u043B\u0430\u0441\u044C";
-      remoteSub.textContent = `\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E: ${updatedStr} \u2022 \u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0435 \u0437\u0430\u043F\u0438\u0441\u0438 \u0438\u043C\u0435\u044E\u0442 \u043F\u0440\u0438\u043E\u0440\u0438\u0442\u0435\u0442 \u043D\u0430\u0434 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u043E\u0439 \u0431\u0430\u0437\u043E\u0439`;
-      remoteInfo.appendChild(remoteSub);
-      if (remoteState.lastError) {
-        const errHint = document.createElement("div");
-        errHint.className = "sl-hint";
-        errHint.style.color = "#fca5a5";
-        errHint.textContent = remoteState.lastError;
-        remoteInfo.appendChild(errHint);
-      }
-      remoteRow.appendChild(remoteInfo);
-      const refreshDbBtn = document.createElement("button");
-      refreshDbBtn.type = "button";
-      refreshDbBtn.className = "sl-btn sl-btn-sm";
-      refreshDbBtn.disabled = this.busy;
-      refreshDbBtn.textContent = "\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C \u0431\u0430\u0437\u0443";
-      refreshDbBtn.onclick = async () => {
-        this.busy = true;
-        this.statusMessage = { ok: true, text: "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 SpotifyLibertyDB\u2026" };
-        this.render();
-        try {
-          const res = await this.store.refreshRemoteDb(true);
-          this.statusMessage = { ok: res.ok, text: res.message };
-        } finally {
-          this.busy = false;
-          this.render();
-        }
-      };
-      remoteRow.appendChild(refreshDbBtn);
-      remoteCard.appendChild(remoteRow);
-      body.appendChild(remoteCard);
       if (list.length === 0) {
         const empty = document.createElement("div");
         empty.className = "sl-empty";
@@ -4116,6 +5210,346 @@
         listEl.appendChild(this.renderTrackRow(list[i], "library", list, i));
       }
       body.appendChild(listEl);
+    }
+    renderAppearanceTab(body) {
+      const ap = this.store.getSettings().appearance;
+      const p = ap.palette;
+      const textContrast = computeContrastRatio(p.text, p.bg);
+      const accentFg = pickReadableForeground(p.accent);
+      const accentContrast = computeContrastRatio(p.accent, accentFg);
+      const previewCard = document.createElement("div");
+      previewCard.className = "sl-preview-box";
+      previewCard.style.background = p.surface;
+      previewCard.style.color = p.text;
+      previewCard.style.fontSize = `${ap.fontSizePx}px`;
+      previewCard.style.fontWeight = String(ap.fontWeight);
+      const prevHead = document.createElement("div");
+      prevHead.style.display = "flex";
+      prevHead.style.justifyContent = "space-between";
+      prevHead.style.alignItems = "center";
+      prevHead.style.gap = "8px";
+      const prevTitle = document.createElement("strong");
+      prevTitle.textContent = "\u041F\u0440\u0435\u0434\u043F\u0440\u043E\u0441\u043C\u043E\u0442\u0440 \u2022 SpotifyLiberty 0123456789";
+      prevHead.appendChild(prevTitle);
+      const contrastBadge = document.createElement("span");
+      contrastBadge.className = textContrast >= 4.5 ? "sl-badge" : "sl-badge sl-badge-warn";
+      contrastBadge.textContent = `\u041A\u043E\u043D\u0442\u0440\u0430\u0441\u0442 \u0442\u0435\u043A\u0441\u0442\u0430 ${textContrast}:1 ${textContrast >= 4.5 ? "AA \u2713" : "\u26A0"} \u2022 \u0410\u043A\u0446\u0435\u043D\u0442 ${accentContrast}:1`;
+      prevHead.appendChild(contrastBadge);
+      previewCard.appendChild(prevHead);
+      const prevSub = document.createElement("div");
+      prevSub.style.color = p.subtext;
+      prevSub.textContent = "\u041A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430: \u0421\u044A\u0435\u0448\u044C \u0435\u0449\u0451 \u044D\u0442\u0438\u0445 \u043C\u044F\u0433\u043A\u0438\u0445 \u0444\u0440\u0430\u043D\u0446\u0443\u0437\u0441\u043A\u0438\u0445 \u0431\u0443\u043B\u043E\u043A. English: The quick brown fox 320 kbps 44.1 kHz.";
+      previewCard.appendChild(prevSub);
+      const prevBtns = document.createElement("div");
+      prevBtns.className = "sl-toolbar";
+      const samplePrimary = document.createElement("button");
+      samplePrimary.type = "button";
+      samplePrimary.className = "sl-btn sl-btn-primary sl-btn-sm";
+      samplePrimary.textContent = "\u0410\u043A\u0442\u0438\u0432\u043D\u0430\u044F \u043A\u043D\u043E\u043F\u043A\u0430";
+      prevBtns.appendChild(samplePrimary);
+      const sampleDisabled = document.createElement("button");
+      sampleDisabled.type = "button";
+      sampleDisabled.className = "sl-btn sl-btn-sm";
+      sampleDisabled.disabled = true;
+      sampleDisabled.textContent = "\u041E\u0442\u043A\u043B\u044E\u0447\u0451\u043D\u043D\u0430\u044F";
+      prevBtns.appendChild(sampleDisabled);
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "sl-btn sl-btn-danger sl-btn-sm";
+      resetBtn.style.marginLeft = "auto";
+      resetBtn.textContent = "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u0435";
+      resetBtn.onclick = () => {
+        this.store.resetAppearance();
+        this.statusMessage = { ok: true, text: "\u041E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u0435 \u0441\u0431\u0440\u043E\u0448\u0435\u043D\u043E \u043A \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F\u043C Spotify \u043F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E." };
+        this.render();
+      };
+      prevBtns.appendChild(resetBtn);
+      previewCard.appendChild(prevBtns);
+      body.appendChild(previewCard);
+      const fontCard = document.createElement("div");
+      fontCard.className = "sl-card";
+      const fTitle = document.createElement("strong");
+      fTitle.textContent = "\u0428\u0440\u0438\u0444\u0442 \u0438 \u0442\u0438\u043F\u043E\u0433\u0440\u0430\u0444\u0438\u043A\u0430";
+      fontCard.appendChild(fTitle);
+      const fontGrid = document.createElement("div");
+      fontGrid.className = "sl-form-grid";
+      const fField = document.createElement("div");
+      fField.className = "sl-field";
+      const fLbl = document.createElement("label");
+      fLbl.className = "sl-label";
+      fLbl.textContent = "\u0413\u0430\u0440\u043D\u0438\u0442\u0443\u0440\u0430";
+      fField.appendChild(fLbl);
+      const fSel = document.createElement("select");
+      fSel.className = "sl-select";
+      for (const fp of FONT_PRESETS) {
+        const opt = document.createElement("option");
+        opt.value = fp.id;
+        opt.textContent = fp.label;
+        opt.selected = ap.fontPreset === fp.id;
+        fSel.appendChild(opt);
+      }
+      if (ap.customFontKey) {
+        const opt = document.createElement("option");
+        opt.value = "custom";
+        opt.textContent = `\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0439: ${ap.customFontName || "\u0444\u0430\u0439\u043B"}`;
+        opt.selected = ap.fontPreset === "custom";
+        fSel.appendChild(opt);
+      }
+      fSel.onchange = () => {
+        const nextId = fSel.value;
+        const meta = getPresetById(nextId);
+        const validWeights = meta?.supportedWeights ?? [400, 500, 600, 700];
+        const nextWeight = validWeights.includes(ap.fontWeight) ? ap.fontWeight : validWeights[0];
+        this.store.updateAppearance({ fontPreset: nextId, fontWeight: nextWeight });
+      };
+      fField.appendChild(fSel);
+      const activeFontMeta = getPresetById(ap.fontPreset);
+      const fNote = document.createElement("div");
+      fNote.className = "sl-hint";
+      fNote.textContent = ap.fontPreset === "custom" ? `\u0417\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u043D\u044B\u0439 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0439 \u0448\u0440\u0438\u0444\u0442 \xAB${ap.customFontName || "\u0444\u0430\u0439\u043B"}\xBB (\u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E \u0432 IndexedDB).` : activeFontMeta?.licenseNote || "";
+      fField.appendChild(fNote);
+      fontGrid.appendChild(fField);
+      const szField = document.createElement("div");
+      szField.className = "sl-field";
+      const szLbl = document.createElement("label");
+      szLbl.className = "sl-label";
+      szLbl.textContent = `\u0420\u0430\u0437\u043C\u0435\u0440 \u0442\u0435\u043A\u0441\u0442\u0430: ${ap.fontSizePx} px`;
+      const szRange = document.createElement("input");
+      szRange.type = "range";
+      szRange.min = "12";
+      szRange.max = "18";
+      szRange.step = "1";
+      szRange.value = String(ap.fontSizePx);
+      szRange.onchange = () => this.store.updateAppearance({ fontSizePx: Number(szRange.value) });
+      szField.appendChild(szLbl);
+      szField.appendChild(szRange);
+      fontGrid.appendChild(szField);
+      const wtField = document.createElement("div");
+      wtField.className = "sl-field";
+      const wtLbl = document.createElement("label");
+      wtLbl.className = "sl-label";
+      wtLbl.textContent = "\u041D\u0430\u0441\u044B\u0449\u0435\u043D\u043D\u043E\u0441\u0442\u044C (\u0436\u0438\u0440\u043D\u043E\u0441\u0442\u044C)";
+      const wtSel = document.createElement("select");
+      wtSel.className = "sl-select";
+      const supported = activeFontMeta?.supportedWeights ?? [300, 400, 500, 600, 700];
+      for (const w of supported) {
+        const opt = document.createElement("option");
+        opt.value = String(w);
+        opt.textContent = w === 300 ? "300 (\u0422\u043E\u043D\u043A\u0438\u0439)" : w === 400 ? "400 (\u041E\u0431\u044B\u0447\u043D\u044B\u0439)" : w === 500 ? "500 (\u0421\u0440\u0435\u0434\u043D\u0438\u0439)" : w === 600 ? "600 (\u041F\u043E\u043B\u0443\u0436\u0438\u0440\u043D\u044B\u0439)" : "700 (\u0416\u0438\u0440\u043D\u044B\u0439)";
+        opt.selected = ap.fontWeight === w;
+        wtSel.appendChild(opt);
+      }
+      wtSel.onchange = () => this.store.updateAppearance({ fontWeight: Number(wtSel.value) });
+      wtField.appendChild(wtLbl);
+      wtField.appendChild(wtSel);
+      fontGrid.appendChild(wtField);
+      fontCard.appendChild(fontGrid);
+      const fontActions = document.createElement("div");
+      fontActions.className = "sl-toolbar";
+      const importFontBtn = document.createElement("button");
+      importFontBtn.type = "button";
+      importFontBtn.className = "sl-btn sl-btn-sm";
+      importFontBtn.textContent = "\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u0432\u043E\u0439 \u0448\u0440\u0438\u0444\u0442 (.woff2 / .woff / .ttf)";
+      importFontBtn.onclick = async () => {
+        const res = await importCustomFontFile();
+        if (!res) {
+          this.statusMessage = { ok: false, text: "\u0428\u0440\u0438\u0444\u0442 \u043D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D \u0438\u043B\u0438 \u0444\u043E\u0440\u043C\u0430\u0442 \u043D\u0435 \u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u0442\u0441\u044F (.woff2, .woff, .ttf)." };
+          this.render();
+          return;
+        }
+        this.store.updateAppearance({
+          fontPreset: "custom",
+          customFontKey: res.key,
+          customFontName: res.name
+        });
+        this.statusMessage = { ok: true, text: `\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0439 \u0448\u0440\u0438\u0444\u0442 \xAB${res.name}\xBB \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D.` };
+        this.render();
+      };
+      fontActions.appendChild(importFontBtn);
+      fontCard.appendChild(fontActions);
+      body.appendChild(fontCard);
+      const themeCard = document.createElement("div");
+      themeCard.className = "sl-card";
+      const tTitle = document.createElement("strong");
+      tTitle.textContent = "\u0422\u0435\u043C\u0430 \u0438 \u0430\u043A\u0446\u0435\u043D\u0442\u043D\u044B\u0439 \u0446\u0432\u0435\u0442";
+      themeCard.appendChild(tTitle);
+      const presetRow = document.createElement("div");
+      presetRow.className = "sl-toolbar";
+      for (const tp of THEME_PRESETS) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = ap.themePreset === tp.id ? "sl-btn sl-btn-primary sl-btn-sm" : "sl-btn sl-btn-sm";
+        b.textContent = tp.label;
+        b.onclick = () => {
+          this.store.updateAppearance({ themePreset: tp.id, palette: { ...tp.palette } });
+        };
+        presetRow.appendChild(b);
+      }
+      themeCard.appendChild(presetRow);
+      const swatchRow = document.createElement("div");
+      swatchRow.className = "sl-toolbar";
+      const swLbl = document.createElement("span");
+      swLbl.className = "sl-label";
+      swLbl.textContent = "\u0411\u044B\u0441\u0442\u0440\u044B\u0439 \u0430\u043A\u0446\u0435\u043D\u0442:";
+      swatchRow.appendChild(swLbl);
+      for (const hex of ACCENT_SWATCHES) {
+        const sw = document.createElement("button");
+        sw.type = "button";
+        sw.className = "sl-swatch";
+        sw.style.background = hex;
+        sw.setAttribute("aria-label", `\u0410\u043A\u0446\u0435\u043D\u0442 ${hex}`);
+        sw.setAttribute("aria-pressed", String(p.accent.toLowerCase() === hex.toLowerCase()));
+        sw.onclick = () => {
+          this.store.updateAppearance({ themePreset: "custom", palette: { ...p, accent: hex } });
+        };
+        swatchRow.appendChild(sw);
+      }
+      themeCard.appendChild(swatchRow);
+      const colorGrid = document.createElement("div");
+      colorGrid.className = "sl-form-grid";
+      const colorDefs = [
+        { key: "bg", label: "\u0424\u043E\u043D" },
+        { key: "surface", label: "\u0424\u043E\u043D \u043F\u0430\u043D\u0435\u043B\u0435\u0439" },
+        { key: "text", label: "\u041E\u0441\u043D\u043E\u0432\u043D\u043E\u0439 \u0442\u0435\u043A\u0441\u0442" },
+        { key: "subtext", label: "\u0412\u0442\u043E\u0440\u0438\u0447\u043D\u044B\u0439 \u0442\u0435\u043A\u0441\u0442" },
+        { key: "accent", label: "\u0410\u043A\u0446\u0435\u043D\u0442\u043D\u044B\u0439 \u0446\u0432\u0435\u0442" }
+      ];
+      for (const cd of colorDefs) {
+        const field = document.createElement("div");
+        field.className = "sl-field";
+        const lbl = document.createElement("label");
+        lbl.className = "sl-label";
+        lbl.textContent = cd.label;
+        const row = document.createElement("div");
+        row.className = "sl-toolbar";
+        const picker = document.createElement("input");
+        picker.type = "color";
+        picker.value = p[cd.key];
+        picker.style.width = "36px";
+        picker.style.height = "34px";
+        picker.style.border = "none";
+        picker.style.background = "transparent";
+        picker.onchange = () => {
+          this.store.updateAppearance({
+            themePreset: "custom",
+            palette: { ...p, [cd.key]: picker.value }
+          });
+        };
+        const hexInput = document.createElement("input");
+        hexInput.className = "sl-input sl-input-grow";
+        hexInput.value = p[cd.key];
+        hexInput.maxLength = 7;
+        hexInput.setAttribute("aria-label", `${cd.label} (HEX)`);
+        hexInput.onchange = () => {
+          const val = hexInput.value.trim();
+          if (isValidHexColor(val)) {
+            this.store.updateAppearance({
+              themePreset: "custom",
+              palette: { ...p, [cd.key]: val }
+            });
+          } else {
+            hexInput.value = p[cd.key];
+          }
+        };
+        row.appendChild(picker);
+        row.appendChild(hexInput);
+        field.appendChild(lbl);
+        field.appendChild(row);
+        colorGrid.appendChild(field);
+      }
+      themeCard.appendChild(colorGrid);
+      body.appendChild(themeCard);
+      const fxCard = document.createElement("div");
+      fxCard.className = "sl-card";
+      const fxTitle = document.createElement("strong");
+      fxTitle.textContent = "\u0421\u043D\u0435\u0433 \u0438 \u0432\u0438\u0437\u0443\u0430\u043B\u044C\u043D\u044B\u0435 \u044D\u0444\u0444\u0435\u043A\u0442\u044B";
+      fxCard.appendChild(fxTitle);
+      const addFxToggle = (label, checked, onChange) => {
+        const lbl = document.createElement("label");
+        lbl.className = "sl-switch-label";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = checked;
+        cb.onchange = () => onChange(cb.checked);
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(label));
+        fxCard.appendChild(lbl);
+      };
+      addFxToggle(
+        "\u041F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u0441\u043D\u0435\u0433 (\u043F\u0440\u043E\u043F\u0443\u0441\u043A\u0430\u0435\u0442 \u043A\u043B\u0438\u043A\u0438 \u0438 \u043F\u0440\u043E\u043A\u0440\u0443\u0442\u043A\u0443, \u043F\u0430\u0443\u0437\u0430 \u043F\u0440\u0438 \u0441\u043A\u0440\u044B\u0442\u043E\u043C \u043E\u043A\u043D\u0435)",
+        ap.snow.enabled,
+        (v) => this.store.updateAppearance({ snow: { ...ap.snow, enabled: v } })
+      );
+      addFxToggle(
+        "\u041F\u043B\u0430\u0432\u043D\u044B\u0435 \u043F\u0435\u0440\u0435\u0445\u043E\u0434\u044B \u0438\u043D\u0442\u0435\u0440\u0444\u0435\u0439\u0441\u0430",
+        ap.smoothTransitions,
+        (v) => this.store.updateAppearance({ smoothTransitions: v })
+      );
+      addFxToggle(
+        "\u0420\u0430\u0437\u043C\u044B\u0442\u0438\u0435 \u0444\u043E\u043D\u0430 (backdrop blur)",
+        ap.backdropBlur,
+        (v) => this.store.updateAppearance({ backdropBlur: v })
+      );
+      addFxToggle(
+        "\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0432\u0441\u0435 \u044D\u0444\u0444\u0435\u043A\u0442\u044B (\u043C\u0438\u043D\u0438\u043C\u0430\u043B\u044C\u043D\u0430\u044F \u043D\u0430\u0433\u0440\u0443\u0437\u043A\u0430, \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u0435\u0442 prefers-reduced-motion)",
+        ap.disableAllEffects,
+        (v) => this.store.updateAppearance({ disableAllEffects: v })
+      );
+      if (ap.snow.enabled && !ap.disableAllEffects) {
+        const snowGrid = document.createElement("div");
+        snowGrid.className = "sl-form-grid";
+        const addSlider = (label, min, max, step, val, onChange) => {
+          const f = document.createElement("div");
+          f.className = "sl-field";
+          const l = document.createElement("label");
+          l.className = "sl-label";
+          l.textContent = label;
+          const r = document.createElement("input");
+          r.type = "range";
+          r.min = String(min);
+          r.max = String(max);
+          r.step = String(step);
+          r.value = String(val);
+          r.onchange = () => onChange(Number(r.value));
+          f.appendChild(l);
+          f.appendChild(r);
+          snowGrid.appendChild(f);
+        };
+        addSlider(
+          `\u0418\u043D\u0442\u0435\u043D\u0441\u0438\u0432\u043D\u043E\u0441\u0442\u044C: ${ap.snow.intensity}`,
+          10,
+          150,
+          5,
+          ap.snow.intensity,
+          (v) => this.store.updateAppearance({ snow: { ...ap.snow, intensity: v } })
+        );
+        addSlider(
+          `\u0421\u043A\u043E\u0440\u043E\u0441\u0442\u044C: ${ap.snow.speed.toFixed(1)}x`,
+          0.3,
+          3,
+          0.1,
+          ap.snow.speed,
+          (v) => this.store.updateAppearance({ snow: { ...ap.snow, speed: v } })
+        );
+        addSlider(
+          `\u0420\u0430\u0437\u043C\u0435\u0440 \u0441\u043D\u0435\u0436\u0438\u043D\u043E\u043A: ${ap.snow.size.toFixed(1)} px`,
+          1.5,
+          7,
+          0.5,
+          ap.snow.size,
+          (v) => this.store.updateAppearance({ snow: { ...ap.snow, size: v } })
+        );
+        addSlider(
+          `\u041F\u0440\u043E\u0437\u0440\u0430\u0447\u043D\u043E\u0441\u0442\u044C: ${Math.round(ap.snow.opacity * 100)}%`,
+          0.1,
+          1,
+          0.05,
+          ap.snow.opacity,
+          (v) => this.store.updateAppearance({ snow: { ...ap.snow, opacity: v } })
+        );
+        fxCard.appendChild(snowGrid);
+      }
+      body.appendChild(fxCard);
     }
     renderTrackRow(rec, context, libraryList, libraryIndex) {
       const wrapper = document.createElement("div");
@@ -4145,13 +5579,13 @@
       info.appendChild(title);
       const sub = document.createElement("div");
       sub.className = "sl-track-sub";
-      sub.textContent = rec.artist || (rec.yandexTrackId ? `\u042F\u043D\u0434\u0435\u043A\u0441 ID: ${rec.yandexTrackId}` : "\u0418\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C \u043D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D");
+      sub.textContent = rec.artist || "\u0418\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C \u043D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D";
       info.appendChild(sub);
       const meta = document.createElement("div");
       meta.className = "sl-track-meta";
       const srcBadge = document.createElement("span");
       srcBadge.className = "sl-badge sl-badge-muted";
-      srcBadge.textContent = rec.sourceType === "https_url" ? "HTTPS" : rec.sourceType === "local_handle" ? `\u0424\u0430\u0439\u043B: ${rec.fileName || "\u0434\u0438\u0441\u043A"}` : `\u041A\u043E\u043F\u0438\u044F: ${rec.fileName || "\u0431\u0430\u0437\u0430"}`;
+      srcBadge.textContent = rec.sourceType === "https_url" ? rec.sources[0]?.label || "HTTPS" : rec.sourceType === "local_handle" ? `\u0424\u0430\u0439\u043B: ${rec.fileName || "\u0434\u0438\u0441\u043A"}` : `\u041A\u043E\u043F\u0438\u044F: ${rec.fileName || "\u0431\u0430\u0437\u0430"}`;
       meta.appendChild(srcBadge);
       if (context === "replacements" || rec.spotifyTrackId) {
         const st = statusLabel(rec.spotifyMatchStatus);
@@ -4167,12 +5601,6 @@
         spBadge.textContent = `Spotify: ${rec.spotifyTrackId.slice(0, 8)}\u2026`;
         spBadge.title = rec.spotifyUri || rec.spotifyTrackId;
         meta.appendChild(spBadge);
-      }
-      if (rec.yandexTrackId) {
-        const ymBadge = document.createElement("span");
-        ymBadge.className = "sl-badge sl-badge-muted";
-        ymBadge.textContent = `YM: ${rec.yandexTrackId}`;
-        meta.appendChild(ymBadge);
       }
       info.appendChild(meta);
       if (rec.spotifyMatchReason && rec.spotifyMatchStatus !== "verified" && context === "replacements") {
@@ -4214,10 +5642,8 @@
         recheckBtn.type = "button";
         recheckBtn.className = "sl-btn sl-btn-sm";
         recheckBtn.disabled = this.busy;
-        recheckBtn.textContent = "\u041F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C Spotify ID";
-        recheckBtn.onclick = () => {
-          void this.recheckRecord(rec.id);
-        };
+        recheckBtn.textContent = "\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C ID";
+        recheckBtn.onclick = () => void this.recheckRecord(rec.id);
         actions.appendChild(recheckBtn);
       } else if (!rec.spotifyTrackId) {
         const bindBtn = document.createElement("button");
@@ -4381,12 +5807,12 @@
       grid.appendChild(
         this.makeTextField("\u0412\u0435\u0440\u0441\u0438\u044F \u0437\u0430\u043F\u0438\u0441\u0438", draft.version, "\u041E\u0440\u0438\u0433\u0438\u043D\u0430\u043B, Remix, Live, Remaster\u2026", (v) => draft.version = v)
       );
-      grid.appendChild(this.makeTextField("ISRC", draft.isrc, "\u041D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E", (v) => draft.isrc = v));
       grid.appendChild(this.makeTextField("\u041E\u0431\u043B\u043E\u0436\u043A\u0430 (HTTPS URL)", draft.coverUrl, "https://\u2026", (v) => draft.coverUrl = v));
       grid.appendChild(
-        this.makeTextField("\u042F\u043D\u0434\u0435\u043A\u0441 Track ID (\u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E\u0435 \u043F\u043E\u043B\u0435)", draft.yandexTrackId, "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: 48591491", (v) => {
-          draft.yandexTrackId = v;
-        })
+        this.makeTextField("\u0421\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0442\u0435\u043A\u0441\u0442 (.lrc / .json, \u043D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E)", draft.lyricsUrl, "https://\u2026/track.lrc", (v) => draft.lyricsUrl = v)
+      );
+      grid.appendChild(
+        this.makeTextField("\u0421\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0442\u0435\u043A\u0441\u0442\u0430 (\u043C\u0441)", draft.lyricsOffsetMs, "0", (v) => draft.lyricsOffsetMs = v)
       );
       card.appendChild(grid);
       const srcCard = document.createElement("div");
@@ -4421,9 +5847,7 @@
         urlInput.className = "sl-input sl-input-grow";
         urlInput.placeholder = "https://example.com/track.mp3";
         urlInput.value = draft.audioUrl;
-        urlInput.oninput = () => {
-          draft.audioUrl = urlInput.value;
-        };
+        urlInput.oninput = () => draft.audioUrl = urlInput.value;
         srcRow.appendChild(urlInput);
       } else {
         const pickBtn = document.createElement("button");
@@ -4515,17 +5939,14 @@
         if (isYandexTrackId(draft.spotifyInput.trim())) {
           this.statusMessage = {
             ok: false,
-            text: "\u0427\u0438\u0441\u043B\u043E\u0432\u043E\u0439 ID \u043F\u043E\u0445\u043E\u0436 \u043D\u0430 ID \u042F\u043D\u0434\u0435\u043A\u0441 \u041C\u0443\u0437\u044B\u043A\u0438. \u0412 \u043F\u043E\u043B\u0435 Spotify \u043D\u0443\u0436\u043D\u043E \u0443\u043A\u0430\u0437\u044B\u0432\u0430\u0442\u044C 22-\u0441\u0438\u043C\u0432\u043E\u043B\u044C\u043D\u044B\u0439 Spotify Track ID, URI \u0438\u043B\u0438 \u0441\u0441\u044B\u043B\u043A\u0443 open.spotify.com/track/\u2026"
+            text: "\u0427\u0438\u0441\u043B\u043E\u0432\u043E\u0439 ID \u043D\u0435 \u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F Spotify Track ID. \u0423\u043A\u0430\u0436\u0438\u0442\u0435 22-\u0441\u0438\u043C\u0432\u043E\u043B\u044C\u043D\u044B\u0439 Spotify Track ID, URI \u0438\u043B\u0438 \u0441\u0441\u044B\u043B\u043A\u0443 open.spotify.com/track/\u2026"
           };
           this.render();
           return;
         }
         const parsed = parseSpotifyTrackInput(draft.spotifyInput);
         if (!parsed) {
-          this.statusMessage = {
-            ok: false,
-            text: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 Spotify URI, ID \u0438\u043B\u0438 \u0441\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0442\u0440\u0435\u043A."
-          };
+          this.statusMessage = { ok: false, text: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 Spotify URI, ID \u0438\u043B\u0438 \u0441\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0442\u0440\u0435\u043A." };
           this.render();
           return;
         }
@@ -4551,10 +5972,23 @@
         this.render();
         return;
       }
+      let lyrics = null;
+      if (draft.lyricsUrl.trim()) {
+        const lCheck = validateHttpsAudioUrl(draft.lyricsUrl);
+        if (!lCheck.valid || !lCheck.normalized) {
+          this.statusMessage = { ok: false, text: "\u0421\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0442\u0435\u043A\u0441\u0442 \u0434\u043E\u043B\u0436\u043D\u0430 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C HTTPS." };
+          this.render();
+          return;
+        }
+        lyrics = {
+          url: lCheck.normalized,
+          format: draft.lyricsFormat,
+          offsetMs: Number(draft.lyricsOffsetMs) || 0
+        };
+      }
       const payload = {
         spotifyTrackId,
-        yandexTrackId: draft.yandexTrackId.trim() || null,
-        spotifyMatchStatus: spotifyTrackId ? "unverified" : "unverified",
+        spotifyMatchStatus: "unverified",
         spotifyMatchManuallyConfirmed: Boolean(spotifyTrackId),
         title,
         artist: draft.artist.trim(),
@@ -4565,6 +5999,7 @@
         durationMs: null,
         sourceType: draft.sourceType,
         audioUrl,
+        lyrics,
         mediaKey: draft.sourceType === "https_url" ? null : draft.mediaKey,
         fileName: draft.sourceType === "https_url" ? null : draft.fileName,
         mimeType: draft.sourceType === "https_url" ? null : draft.mimeType,
@@ -4597,8 +6032,12 @@
       const dbCard = document.createElement("div");
       dbCard.className = "sl-card";
       const dbTitle = document.createElement("strong");
-      dbTitle.textContent = "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F LibertyDB (\u0432\u0435\u0440\u0441\u0438\u043E\u043D\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 JSON v2, \u0430\u0432\u0442\u043E\u043C\u0438\u0433\u0440\u0430\u0446\u0438\u044F v1)";
+      dbTitle.textContent = "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F LibertyDB (\u0432\u0435\u0440\u0441\u0438\u043E\u043D\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 JSON v3, \u0442\u043E\u043B\u044C\u043A\u043E Spotify Track ID)";
       dbCard.appendChild(dbTitle);
+      const dbHint = document.createElement("div");
+      dbHint.className = "sl-hint";
+      dbHint.textContent = "\u042D\u043A\u0441\u043F\u043E\u0440\u0442 \u0441\u043E\u0434\u0435\u0440\u0436\u0438\u0442 \u0432\u0430\u0448\u0438 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0435 \u0437\u0430\u043F\u0438\u0441\u0438, \u043B\u0438\u0447\u043D\u0443\u044E \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0443 \u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u044F \u0431\u0435\u0437 \u0441\u0442\u043E\u0440\u043E\u043D\u043D\u0438\u0445 ID \u0438 \u0431\u0435\u0437 \u0441\u0435\u043A\u0440\u0435\u0442\u043E\u0432. \u0421\u0442\u0430\u0440\u044B\u0435 \u0444\u0430\u0439\u043B\u044B v1/v2 \u043C\u0438\u0433\u0440\u0438\u0440\u0443\u044E\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438.";
+      dbCard.appendChild(dbHint);
       const dbRow = document.createElement("div");
       dbRow.className = "sl-toolbar";
       const exportBtn = document.createElement("button");
@@ -4634,87 +6073,16 @@
       dbRow.appendChild(importBtn);
       dbCard.appendChild(dbRow);
       body.appendChild(dbCard);
-      const ymCard = document.createElement("div");
-      ymCard.className = "sl-card";
-      const ymTitle = document.createElement("strong");
-      ymTitle.textContent = "\u0418\u043C\u043F\u043E\u0440\u0442 \u043A\u0430\u0442\u0430\u043B\u043E\u0433\u0430 YM Liberty (list.json)";
-      ymCard.appendChild(ymTitle);
-      const ymHint = document.createElement("div");
-      ymHint.className = "sl-hint";
-      ymHint.textContent = "\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u0443\u0435\u0442 \u042F\u043D\u0434\u0435\u043A\u0441 ID \u0438 \u0441\u0441\u044B\u043B\u043A\u0438 \u0431\u0435\u0437 \u0441\u043A\u0430\u0447\u0438\u0432\u0430\u043D\u0438\u044F \u0430\u0443\u0434\u0438\u043E. \u041F\u043E\u0441\u043B\u0435 \u0438\u043C\u043F\u043E\u0440\u0442\u0430 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C Spotify ID (\u0432\u0441\u044F \u0431\u0430\u0437\u0430)\xBB \u043D\u0430 \u0432\u043A\u043B\u0430\u0434\u043A\u0435 \xAB\u0417\u0430\u043C\u0435\u043D\u044B\xBB \u0434\u043B\u044F \u0441\u043E\u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u0441\u043E Spotify.";
-      ymCard.appendChild(ymHint);
-      ymCard.appendChild(
-        this.makeTextField(
-          "\u0424\u0438\u043B\u044C\u0442\u0440 \u042F\u043D\u0434\u0435\u043A\u0441 ID (\u0447\u0435\u0440\u0435\u0437 \u0437\u0430\u043F\u044F\u0442\u0443\u044E, \u043E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0443\u0441\u0442\u044B\u043C \u0434\u043B\u044F \u0432\u0441\u0435\u0433\u043E \u043A\u0430\u0442\u0430\u043B\u043E\u0433\u0430)",
-          this.ymFilterInput,
-          "48591491, 48592076, 48592086, 63607783, 63607788, 83215345, 97345805",
-          (v) => this.ymFilterInput = v
-        )
-      );
-      const ymRow = document.createElement("div");
-      ymRow.className = "sl-toolbar";
-      const fetchYmBtn = document.createElement("button");
-      fetchYmBtn.type = "button";
-      fetchYmBtn.className = "sl-btn sl-btn-primary";
-      fetchYmBtn.disabled = this.busy;
-      fetchYmBtn.textContent = this.busy ? "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430\u2026" : "\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0438\u0437 URL YM Liberty";
-      fetchYmBtn.onclick = async () => {
-        this.busy = true;
-        this.statusMessage = null;
-        this.render();
-        try {
-          const url = this.store.getSettings().ymLibertyDbUrl;
-          const resp = await fetch(`${url}?t=${Date.now()}`);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const raw = await resp.json();
-          const filterIds = this.ymFilterInput.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
-          const summary = this.store.importYmLiberty(raw, {
-            filterIds: filterIds.length > 0 ? filterIds : void 0,
-            metadataHints: KNOWN_YM_SAMPLES
-          });
-          this.statusMessage = {
-            ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
-            text: `YM Liberty \u0438\u043C\u043F\u043E\u0440\u0442: \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E ${summary.added}, \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E ${summary.updated}, \u043F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E ${summary.skipped}, \u043E\u0448\u0438\u0431\u043E\u043A ${summary.invalid}. \u041F\u0435\u0440\u0435\u0439\u0434\u0438\u0442\u0435 \u043D\u0430 \u0432\u043A\u043B\u0430\u0434\u043A\u0443 \xAB\u0417\u0430\u043C\u0435\u043D\u044B\xBB \u0438 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u0435\u0440\u0435\u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C Spotify ID\xBB.`
-          };
-        } catch (err) {
-          this.statusMessage = {
-            ok: false,
-            text: `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0431\u0430\u0437\u0443 YM Liberty: ${err instanceof Error ? err.message : String(err)}`
-          };
-        } finally {
-          this.busy = false;
-          this.render();
-        }
-      };
-      ymRow.appendChild(fetchYmBtn);
-      const sampleIdsBtn = document.createElement("button");
-      sampleIdsBtn.type = "button";
-      sampleIdsBtn.className = "sl-btn";
-      sampleIdsBtn.textContent = "\u041F\u043E\u0434\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u0442\u0435\u0441\u0442\u043E\u0432\u044B\u0435 ID (\u0432\u043A\u043B. \u0427\u041F)";
-      sampleIdsBtn.onclick = () => {
-        this.ymFilterInput = "48591491, 48592076, 48592086, 63607783, 63607788, 83215345, 97345805";
-        this.render();
-      };
-      ymRow.appendChild(sampleIdsBtn);
-      const ymFileBtn = document.createElement("button");
-      ymFileBtn.type = "button";
-      ymFileBtn.className = "sl-btn";
-      ymFileBtn.textContent = "\u0418\u0437 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0433\u043E list.json";
-      ymFileBtn.onclick = () => this.pickJsonFile((raw) => {
-        const filterIds = this.ymFilterInput.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
-        const summary = this.store.importYmLiberty(raw, {
-          filterIds: filterIds.length > 0 ? filterIds : void 0,
-          metadataHints: KNOWN_YM_SAMPLES
-        });
-        this.statusMessage = {
-          ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
-          text: `YM Liberty (\u0444\u0430\u0439\u043B): \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E ${summary.added}, \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E ${summary.updated}, \u043F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E ${summary.skipped}, \u043E\u0448\u0438\u0431\u043E\u043A ${summary.invalid}.`
-        };
-        this.render();
-      });
-      ymRow.appendChild(ymFileBtn);
-      ymCard.appendChild(ymRow);
-      body.appendChild(ymCard);
+      const remoteCard = document.createElement("div");
+      remoteCard.className = "sl-card";
+      const remoteTitle = document.createElement("strong");
+      remoteTitle.textContent = "\u0426\u0435\u043D\u0442\u0440\u0430\u043B\u0438\u0437\u043E\u0432\u0430\u043D\u043D\u0430\u044F \u0431\u0430\u0437\u0430 SpotifyLibertyDB";
+      remoteCard.appendChild(remoteTitle);
+      const remoteHint = document.createElement("div");
+      remoteHint.className = "sl-hint";
+      remoteHint.textContent = "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u0431\u0430\u0437\u0430 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0437\u0430\u043C\u0435\u043D \u0437\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u0438\u0437 SpotifyLibertyDB \u043F\u043E Spotify Track ID. \u0414\u043B\u044F \u043A\u043E\u043D\u0432\u0435\u0440\u0442\u0430\u0446\u0438\u0438 \u0441\u0442\u043E\u0440\u043E\u043D\u043D\u0438\u0445 \u043A\u0430\u0442\u0430\u043B\u043E\u0433\u043E\u0432 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442\u0441\u044F \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u044B\u0439 \u0441\u043A\u0440\u0438\u043F\u0442 scripts/convert-ym-db.mjs.";
+      remoteCard.appendChild(remoteHint);
+      body.appendChild(remoteCard);
     }
     pickJsonFile(onLoaded) {
       const input = document.createElement("input");
@@ -4738,6 +6106,7 @@
     }
     renderSettingsTab(body) {
       const settings = this.store.getSettings();
+      const engState = this.engine.getState();
       const card = document.createElement("div");
       card.className = "sl-card";
       const addToggle = (label, checked, onChange) => {
@@ -4767,33 +6136,78 @@
         (v) => this.store.updateSettings({ showActiveIndicator: v })
       );
       addToggle(
-        "\u0410\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0442\u044C SpotifyLibertyDB \u043F\u0440\u0438 \u0437\u0430\u043F\u0443\u0441\u043A\u0435 (\u043D\u0435 \u0447\u0430\u0449\u0435 \u0440\u0430\u0437\u0430 \u0432 30 \u043C\u0438\u043D)",
+        "\u0421\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0442\u0435\u043A\u0441\u0442 \u043F\u0435\u0441\u043D\u0438 \u0432 \u0448\u0442\u0430\u0442\u043D\u043E\u043C \u0440\u0430\u0437\u0434\u0435\u043B\u0435 Spotify",
+        settings.enableSyncedLyrics,
+        (v) => this.store.updateSettings({ enableSyncedLyrics: v })
+      );
+      addToggle(
+        "\u0410\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0442\u044C SpotifyLibertyDB \u043F\u0440\u0438 \u0437\u0430\u043F\u0443\u0441\u043A\u0435 (\u0440\u0430\u0437 \u0432 30 \u043C\u0438\u043D)",
         settings.autoRefreshRemoteDb,
         (v) => this.store.updateSettings({ autoRefreshRemoteDb: v })
       );
+      const qField = document.createElement("div");
+      qField.className = "sl-field";
+      const qLbl = document.createElement("label");
+      qLbl.className = "sl-label";
+      qLbl.textContent = "\u041F\u0440\u0435\u0434\u043F\u043E\u0447\u0442\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0435 \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u043E \u0430\u0443\u0434\u0438\u043E \u043F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E";
+      const qSel = document.createElement("select");
+      qSel.className = "sl-select";
+      for (const key of ["auto", "lossless", "high", "standard", "low"]) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = QUALITY_LABELS[key];
+        opt.selected = settings.preferredAudioQuality === key;
+        qSel.appendChild(opt);
+      }
+      qSel.onchange = () => {
+        const pref = qSel.value;
+        this.store.updateSettings({ preferredAudioQuality: pref });
+        if (this.engine.getState().mode !== "idle") {
+          void this.engine.switchQuality(pref);
+        }
+      };
+      qField.appendChild(qLbl);
+      qField.appendChild(qSel);
+      const qNote = document.createElement("div");
+      qNote.className = "sl-hint";
+      qNote.textContent = engState.activeQuality ? `\u0422\u0435\u043A\u0443\u0449\u0438\u0439 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A: ${engState.activeQuality.variant.label} (${engState.activeQuality.reason})` : "\u0415\u0441\u043B\u0438 \u0443 \u0442\u0440\u0435\u043A\u0430 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u043E \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432 \u0440\u0430\u0437\u043D\u043E\u0433\u043E \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u0430, \u0432\u044B\u0431\u0438\u0440\u0430\u0435\u0442\u0441\u044F \u0441\u043E\u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0443\u044E\u0449\u0438\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442; \u043F\u0440\u0438 \u043E\u0434\u043D\u043E\u043C \u0444\u0430\u0439\u043B\u0435 \u043E\u0442\u043E\u0431\u0440\u0430\u0436\u0430\u044E\u0442\u0441\u044F \u0435\u0433\u043E \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B.";
+      qField.appendChild(qNote);
+      card.appendChild(qField);
+      const offField = document.createElement("div");
+      offField.className = "sl-field";
+      const offLbl = document.createElement("label");
+      offLbl.className = "sl-label";
+      offLbl.textContent = `\u0421\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u0438 \u0442\u0435\u043A\u0441\u0442\u0430: ${settings.lyricsOffsetMs > 0 ? "+" : ""}${settings.lyricsOffsetMs} \u043C\u0441`;
+      const offRange = document.createElement("input");
+      offRange.type = "range";
+      offRange.min = "-3000";
+      offRange.max = "3000";
+      offRange.step = "100";
+      offRange.value = String(settings.lyricsOffsetMs);
+      offRange.onchange = () => this.store.updateSettings({ lyricsOffsetMs: Number(offRange.value) });
+      offField.appendChild(offLbl);
+      offField.appendChild(offRange);
+      card.appendChild(offField);
       card.appendChild(
-        this.makeTextField("\u041E\u0441\u043D\u043E\u0432\u043D\u043E\u0439 URL \u0431\u0430\u0437\u044B SpotifyLibertyDB (list.json)", settings.remoteLibertyDbUrl, "https://raw.githubusercontent.com/\u2026/SpotifyLibertyDB/main/list.json", (v) => {
-          if (validateHttpsAudioUrl(v).valid) {
-            this.store.updateSettings({ remoteLibertyDbUrl: v.trim() });
+        this.makeTextField(
+          "\u041E\u0441\u043D\u043E\u0432\u043D\u043E\u0439 URL \u0431\u0430\u0437\u044B SpotifyLibertyDB (list.json)",
+          settings.remoteLibertyDbUrl,
+          "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json",
+          (v) => {
+            if (validateHttpsAudioUrl(v).valid) {
+              this.store.updateSettings({ remoteLibertyDbUrl: v.trim() });
+            }
           }
-        })
-      );
-      card.appendChild(
-        this.makeTextField("URL \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0433\u043E \u043A\u0430\u0442\u0430\u043B\u043E\u0433\u0430 YM Liberty (list.json)", settings.ymLibertyDbUrl, "https://\u2026", (v) => {
-          if (validateHttpsAudioUrl(v).valid) {
-            this.store.updateSettings({ ymLibertyDbUrl: v.trim() });
-          }
-        })
+        )
       );
       body.appendChild(card);
       const infoCard = document.createElement("div");
       infoCard.className = "sl-card";
       infoCard.innerHTML = `
-      <strong>\u0418\u043D\u0442\u0435\u0433\u0440\u0430\u0446\u0438\u044F \u0441\u043E \u0448\u0442\u0430\u0442\u043D\u044B\u043C \u043F\u043B\u0435\u0435\u0440\u043E\u043C \u0438 \u043F\u0440\u0438\u043E\u0440\u0438\u0442\u0435\u0442 \u0431\u0430\u0437\u044B</strong>
+      <strong>\u0418\u043D\u0442\u0435\u0433\u0440\u0430\u0446\u0438\u044F \u0441\u043E \u0448\u0442\u0430\u0442\u043D\u044B\u043C \u043F\u043B\u0435\u0435\u0440\u043E\u043C, \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u0438 \u0431\u0430\u0437\u043E\u0439</strong>
       <div class="sl-hint">
-        \u2022 \u0423\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0437\u0430\u043C\u0435\u043D\u043E\u0439 (Play/Pause, \u043F\u0440\u043E\u0431\u0435\u043B, \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 \u043F\u0435\u0440\u0435\u043C\u043E\u0442\u043A\u0430, \u0433\u0440\u043E\u043C\u043A\u043E\u0441\u0442\u044C, Next/Prev, \u043F\u043E\u0432\u0442\u043E\u0440, \u043F\u0435\u0440\u0435\u043C\u0435\u0448\u0438\u0432\u0430\u043D\u0438\u0435 \u0438 \u043E\u0447\u0435\u0440\u0435\u0434\u044C) \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u043D\u0430\u043F\u0440\u044F\u043C\u0443\u044E \u0447\u0435\u0440\u0435\u0437 \u0448\u0442\u0430\u0442\u043D\u0443\u044E \u043D\u0438\u0436\u043D\u044E\u044E \u043F\u0430\u043D\u0435\u043B\u044C Spotify.<br/>
-        \u2022 \u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0435 \u0437\u0430\u043F\u0438\u0441\u0438 \u0438 \u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u0432\u0441\u0435\u0433\u0434\u0430 \u0438\u043C\u0435\u044E\u0442 \u043F\u0440\u0438\u043E\u0440\u0438\u0442\u0435\u0442 \u043D\u0430\u0434 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u043E\u0439 \u0431\u0430\u0437\u043E\u0439 SpotifyLibertyDB \u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u044E\u0442\u0441\u044F \u043F\u0440\u0438 \u0435\u0451 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0438.<br/>
-        \u2022 \u041F\u0440\u0438 \u0441\u0435\u0442\u0435\u0432\u043E\u0439 \u043E\u0448\u0438\u0431\u043A\u0435 \u0438\u043B\u0438 \u043F\u043E\u0432\u0440\u0435\u0436\u0434\u0451\u043D\u043D\u043E\u043C JSON \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u043A\u0435\u0448 SpotifyLibertyDB.
+        \u2022 \u0423\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0435 (Play/Pause, \u043F\u0440\u043E\u0431\u0435\u043B, \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 \u043F\u0435\u0440\u0435\u043C\u043E\u0442\u043A\u0430, \u0433\u0440\u043E\u043C\u043A\u043E\u0441\u0442\u044C, Next/Prev, \u043F\u043E\u0432\u0442\u043E\u0440, \u043E\u0447\u0435\u0440\u0435\u0434\u044C) \u0438 \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u0442\u0435\u043A\u0441\u0442 \u0440\u0430\u0431\u043E\u0442\u0430\u044E\u0442 \u0432 \u0448\u0442\u0430\u0442\u043D\u043E\u043C \u0438\u043D\u0442\u0435\u0440\u0444\u0435\u0439\u0441\u0435 Spotify.<br/>
+        \u2022 \u0420\u0430\u0431\u043E\u0447\u0430\u044F \u0431\u0430\u0437\u0430 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0435 Spotify Track ID. \u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u0438\u0435 \u0437\u0430\u043F\u0438\u0441\u0438 \u0438\u043C\u0435\u044E\u0442 \u043F\u0440\u0438\u043E\u0440\u0438\u0442\u0435\u0442 \u043D\u0430\u0434 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u043E\u0439 \u0431\u0430\u0437\u043E\u0439 SpotifyLibertyDB.
       </div>
     `;
       body.appendChild(infoCard);
@@ -4812,18 +6226,30 @@
       inset: 0;
       z-index: 9999;
       background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(6px);
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 20px;
-      font-family: var(--font-family, "Spotify Mix UI", system-ui, -apple-system, sans-serif);
-      color: var(--spice-text, #ffffff);
+      font-family: var(--sl-font-family, var(--font-family, "Spotify Mix UI", system-ui, -apple-system, sans-serif));
+      color: var(--sl-text, var(--spice-text, #ffffff));
+    }
+
+    body.sl-no-blur .sl-overlay {
+      backdrop-filter: none !important;
+    }
+
+    body.sl-no-transitions *,
+    body.sl-no-transitions *::before,
+    body.sl-no-transitions *::after {
+      transition-duration: 0.001ms !important;
+      animation-duration: 0.001ms !important;
     }
 
     .sl-modal {
-      width: min(920px, 100%);
-      max-height: min(86vh, 780px);
-      background: var(--spice-main, #121212);
+      width: min(960px, 100%);
+      max-height: min(88vh, 800px);
+      background: var(--sl-bg, var(--spice-main, #121212));
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 12px;
       display: flex;
@@ -4838,7 +6264,7 @@
       justify-content: space-between;
       gap: 12px;
       padding: 14px 18px;
-      background: var(--spice-card, #181818);
+      background: var(--sl-surface, var(--spice-card, #181818));
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
@@ -4852,7 +6278,7 @@
     .sl-logo {
       width: 24px;
       height: 24px;
-      color: var(--spice-button, #1db954);
+      color: var(--sl-accent, var(--spice-button, #1db954));
       flex-shrink: 0;
     }
 
@@ -4870,14 +6296,14 @@
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
-      background: rgba(29, 185, 84, 0.16);
-      color: var(--spice-button-active, #1ed760);
+      background: color-mix(in srgb, var(--sl-accent, #1db954) 18%, transparent);
+      color: var(--sl-accent, var(--spice-button-active, #1ed760));
       white-space: nowrap;
     }
 
     .sl-badge-muted {
       background: rgba(255, 255, 255, 0.09);
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
     }
 
     .sl-badge-warn {
@@ -4887,9 +6313,10 @@
 
     .sl-tabs {
       display: flex;
-      gap: 6px;
+      flex-wrap: wrap;
+      gap: 4px;
       padding: 10px 18px 0;
-      background: var(--spice-card, #181818);
+      background: var(--sl-surface, var(--spice-card, #181818));
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
@@ -4897,22 +6324,23 @@
       background: transparent;
       border: none;
       border-bottom: 2px solid transparent;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       padding: 8px 12px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       border-radius: 6px 6px 0 0;
+      transition: color 0.15s ease, background 0.15s ease;
     }
 
     .sl-tab:hover {
-      color: var(--spice-text, #ffffff);
-      background: rgba(255, 255, 255, 0.05);
+      color: var(--sl-text, var(--spice-text, #ffffff));
+      background: rgba(255, 255, 255, 0.06);
     }
 
     .sl-tab[aria-selected="true"] {
-      color: var(--spice-text, #ffffff);
-      border-bottom-color: var(--spice-button, #1db954);
+      color: var(--sl-text, var(--spice-text, #ffffff));
+      border-bottom-color: var(--sl-accent, var(--spice-button, #1db954));
     }
 
     .sl-body {
@@ -4933,13 +6361,14 @@
 
     .sl-input, .sl-select, .sl-textarea {
       background: rgba(255, 255, 255, 0.07);
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 6px;
-      color: var(--spice-text, #ffffff);
+      color: var(--sl-text, var(--spice-text, #ffffff));
       padding: 7px 10px;
       font-size: 13px;
       min-height: 34px;
       box-sizing: border-box;
+      font-family: inherit;
     }
 
     .sl-input-grow {
@@ -4948,8 +6377,8 @@
     }
 
     .sl-select option {
-      background: #181818;
-      color: #ffffff;
+      background: var(--sl-surface, #181818);
+      color: var(--sl-text, #ffffff);
     }
 
     .sl-btn {
@@ -4962,15 +6391,17 @@
       border-radius: 999px;
       border: 1px solid rgba(255, 255, 255, 0.16);
       background: rgba(255, 255, 255, 0.08);
-      color: var(--spice-text, #ffffff);
+      color: var(--sl-text, var(--spice-text, #ffffff));
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      font-family: inherit;
+      transition: background 0.15s ease, transform 0.1s ease;
     }
 
     .sl-btn:hover:not(:disabled) {
-      background: rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.16);
     }
 
     .sl-btn:disabled {
@@ -4979,13 +6410,13 @@
     }
 
     .sl-btn-primary {
-      background: var(--spice-button, #1db954);
+      background: var(--sl-accent, var(--spice-button, #1db954));
       border-color: transparent;
-      color: #000000;
+      color: var(--sl-accent-fg, #000000);
     }
 
     .sl-btn-primary:hover:not(:disabled) {
-      background: var(--spice-button-active, #1ed760);
+      background: var(--sl-accent-hover, var(--spice-button-active, #1ed760));
     }
 
     .sl-btn-danger {
@@ -5007,13 +6438,14 @@
     .sl-overlay button:focus-visible,
     .sl-overlay input:focus-visible,
     .sl-overlay select:focus-visible,
-    .sl-overlay textarea:focus-visible {
-      outline: 2px solid var(--spice-button-active, #1ed760);
+    .sl-overlay textarea:focus-visible,
+    .sl-lyric-line:focus-visible {
+      outline: 2px solid var(--sl-accent, var(--spice-button-active, #1ed760));
       outline-offset: 2px;
     }
 
     .sl-card {
-      background: var(--spice-card, #181818);
+      background: var(--sl-surface, var(--spice-card, #181818));
       border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 8px;
       padding: 12px 14px;
@@ -5039,8 +6471,8 @@
     }
 
     .sl-track-row.sl-active-row {
-      border-color: var(--spice-button, #1db954);
-      background: rgba(29, 185, 84, 0.1);
+      border-color: var(--sl-accent, var(--spice-button, #1db954));
+      background: color-mix(in srgb, var(--sl-accent, #1db954) 12%, transparent);
     }
 
     .sl-cover {
@@ -5054,7 +6486,7 @@
       align-items: center;
       justify-content: center;
       font-size: 16px;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       overflow: hidden;
     }
 
@@ -5082,7 +6514,7 @@
 
     .sl-track-sub {
       font-size: 12px;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -5119,12 +6551,12 @@
     .sl-label {
       font-size: 12px;
       font-weight: 600;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
     }
 
     .sl-hint {
       font-size: 11px;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
     }
 
     .sl-error-box {
@@ -5139,16 +6571,16 @@
     .sl-ok-box {
       padding: 10px 12px;
       border-radius: 8px;
-      background: rgba(29, 185, 84, 0.14);
-      border: 1px solid rgba(29, 185, 84, 0.4);
-      color: #bbf7d0;
+      background: color-mix(in srgb, var(--sl-accent, #1db954) 15%, transparent);
+      border: 1px solid color-mix(in srgb, var(--sl-accent, #1db954) 45%, transparent);
+      color: var(--sl-text, #ffffff);
       font-size: 12px;
     }
 
     .sl-empty {
       padding: 28px 16px;
       text-align: center;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       font-size: 13px;
       border: 1px dashed rgba(255, 255, 255, 0.12);
       border-radius: 8px;
@@ -5161,6 +6593,83 @@
       font-size: 13px;
       cursor: pointer;
       user-select: none;
+    }
+
+    .sl-swatch {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      cursor: pointer;
+      padding: 0;
+    }
+
+    .sl-swatch[aria-pressed="true"] {
+      border-color: #ffffff;
+      transform: scale(1.12);
+    }
+
+    .sl-preview-box {
+      border-radius: 10px;
+      padding: 14px 16px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Native Spotify /lyrics synced replacement styles */
+    .sl-lyrics-container {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding: 24px 8px 64px;
+      width: 100%;
+    }
+
+    .sl-lyric-line {
+      font-size: clamp(22px, 2.5vw, 34px);
+      font-weight: 700;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
+      transition: color 0.18s ease, opacity 0.18s ease, transform 0.18s ease;
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+
+    .sl-lyric-passed {
+      color: var(--lyrics-color-passed, rgba(255, 255, 255, 0.45));
+      cursor: pointer;
+    }
+
+    .sl-lyric-active {
+      color: var(--lyrics-color-active, #ffffff);
+      text-shadow: 0 2px 16px rgba(0, 0, 0, 0.25);
+      cursor: pointer;
+    }
+
+    .sl-lyric-upcoming {
+      color: var(--lyrics-color-inactive, rgba(255, 255, 255, 0.65));
+      cursor: pointer;
+    }
+
+    .sl-lyric-passed:hover,
+    .sl-lyric-upcoming:hover {
+      color: var(--lyrics-color-active, #ffffff);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .sl-lyric-unsynced {
+      color: var(--lyrics-color-active, #ffffff);
+      opacity: 0.92;
+      font-weight: 600;
+    }
+
+    .sl-lyrics-footer {
+      margin-top: 20px;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0.65;
     }
   `;
     document.head.appendChild(style);
@@ -5194,13 +6703,23 @@
       store,
       audio,
       bridge,
-      (record) => resolveRecordToAudioUrl(record, false)
+      (record, pref) => resolveRecordToAudioUrl(record, false, pref ?? store.getSettings().preferredAudioQuality)
     );
+    const appearance = new AppearanceManager();
+    const effects = new EffectsManager();
+    const applyVisuals = () => {
+      const ap = store.getSettings().appearance;
+      void appearance.apply(ap);
+      effects.apply(ap);
+    };
+    applyVisuals();
+    const unsubVisuals = store.subscribe(applyVisuals);
     const panel = new LibertyPanel(store, engine);
     const nativePlaybar = new NativePlaybarBridge(engine);
+    const nativeLyrics = new NativeLyricsBridge(engine, store);
     try {
       new Spicetify.Topbar.Button(
-        "SpotifyLiberty \u2014 \u0417\u0430\u043C\u0435\u043D\u044B \u0438 \u043B\u0438\u0447\u043D\u0430\u044F \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430",
+        "SpotifyLiberty \u2014 \u0417\u0430\u043C\u0435\u043D\u044B, \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u0435 \u0438 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430",
         LIBERTY_ICON_SVG,
         () => panel.open()
       );
@@ -5220,7 +6739,8 @@
         engine.subscribe((st) => {
           const show = store.getSettings().showActiveIndicator;
           widget.active = show && st.mode !== "idle";
-          widget.label = st.mode === "replacement" && st.activeRecord ? `SpotifyLiberty: \u0438\u0433\u0440\u0430\u0435\u0442 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B (${st.activeRecord.title})` : st.mode === "library" && st.activeRecord ? `SpotifyLiberty: \u043B\u0438\u0447\u043D\u0430\u044F \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430 (${st.activeRecord.title})` : "SpotifyLiberty";
+          const qLabel = st.activeQuality ? ` \u2022 ${st.activeQuality.variant.label}` : "";
+          widget.label = st.mode === "replacement" && st.activeRecord ? `SpotifyLiberty: \u0438\u0433\u0440\u0430\u0435\u0442 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B (${st.activeRecord.title}${qLabel})` : st.mode === "library" && st.activeRecord ? `SpotifyLiberty: \u043B\u0438\u0447\u043D\u0430\u044F \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430 (${st.activeRecord.title}${qLabel})` : "SpotifyLiberty";
         });
       }
     } catch (err) {
@@ -5245,20 +6765,26 @@
       void store.refreshRemoteDb(false);
     }
     win.__SpotifyLiberty = {
-      version: "3.0.0",
+      version: "4.0.0",
       store,
       engine,
-      openPanel: () => panel.open(),
+      lyricsBridge: nativeLyrics,
+      effects,
+      openPanel: (tab) => panel.open(tab),
       recheckRecord: (id) => panel.recheckRecord(id),
       recheckAll: () => panel.recheckAllRecords(),
       refreshRemoteDb: (force = true) => store.refreshRemoteDb(force),
       destroy: () => {
+        unsubVisuals();
         detach();
+        nativeLyrics.destroy();
         nativePlaybar.destroy();
+        effects.destroy();
+        appearance.destroy();
         panel.close();
       }
     };
-    console.info("[SpotifyLiberty] Initialized v3.0.0 (native playbar + SpotifyLibertyDB).");
+    console.info("[SpotifyLiberty] Initialized v4.0.0 (native player, synced lyrics, appearance, quality).");
   }
   void bootstrap();
 })();

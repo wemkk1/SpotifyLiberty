@@ -1,14 +1,19 @@
+import type { SelectedAudioSource } from "../liberty-db/quality";
 import type { LibertyDbStore } from "../liberty-db/store";
 import { parseSpotifyTrackInput } from "../liberty-db/parser";
-import type { LibertyTrackRecord, MatchCandidate, PlaybackTrackMeta } from "../liberty-db/types";
+import type { AudioQualityPreference, LibertyTrackRecord, MatchCandidate, PlaybackTrackMeta } from "../liberty-db/types";
 
 export interface ResolvedSource {
   url: string;
   fallbackUrls?: string[];
+  selectedQuality?: SelectedAudioSource | null;
   revoke: () => void;
 }
 
-export type SourceResolver = (record: LibertyTrackRecord) => Promise<ResolvedSource>;
+export type SourceResolver = (
+  record: LibertyTrackRecord,
+  preferredQuality?: AudioQualityPreference
+) => Promise<ResolvedSource>;
 
 export interface AudioAdapter {
   readonly currentTime: number;
@@ -54,6 +59,7 @@ export type EngineMode = "idle" | "replacement" | "library";
 export interface PlaybackEngineState {
   mode: EngineMode;
   activeRecord: LibertyTrackRecord | null;
+  activeQuality: SelectedAudioSource | null;
   replacedSpotifyId: string | null;
   isLoading: boolean;
   isPlaying: boolean;
@@ -240,9 +246,11 @@ export class PlaybackEngine {
   private lastSpotifyPauseIssuedAt = 0;
   private lastHandledSpotifyKey: string | null = null;
 
+  private activeLoadedUrl: string | null = null;
   private state: PlaybackEngineState = {
     mode: "idle",
     activeRecord: null,
+    activeQuality: null,
     replacedSpotifyId: null,
     isLoading: false,
     isPlaying: false,
@@ -519,13 +527,15 @@ export class PlaybackEngine {
     });
 
     try {
-      const resolved = await this.resolveSource(record);
+      const pref = this.store.getSettings().preferredAudioQuality;
+      const resolved = await this.resolveSource(record, pref);
       if (gen !== this.generationId) {
         resolved.revoke();
         return;
       }
 
       this.activeRevoke = resolved.revoke;
+      this.activeLoadedUrl = resolved.url;
       this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
       await this.loadWithFallbacks(resolved, gen);
@@ -541,6 +551,7 @@ export class PlaybackEngine {
         isLoading: false,
         isPlaying: !this.audio.paused,
         durationSec: this.audio.duration,
+        activeQuality: resolved.selectedQuality ?? null,
         error: null,
       });
     } catch (err: unknown) {
@@ -578,13 +589,15 @@ export class PlaybackEngine {
     });
 
     try {
-      const resolved = await this.resolveSource(record);
+      const pref = this.store.getSettings().preferredAudioQuality;
+      const resolved = await this.resolveSource(record, pref);
       if (gen !== this.generationId) {
         resolved.revoke();
         return;
       }
 
       this.activeRevoke = resolved.revoke;
+      this.activeLoadedUrl = resolved.url;
       this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
       await this.loadWithFallbacks(resolved, gen);
@@ -598,6 +611,7 @@ export class PlaybackEngine {
         isLoading: false,
         isPlaying: !this.audio.paused,
         durationSec: this.audio.duration,
+        activeQuality: resolved.selectedQuality ?? null,
         error: null,
       });
     } catch (err: unknown) {
@@ -761,12 +775,74 @@ export class PlaybackEngine {
     }
   }
 
+  /**
+   * Switches audio quality during active playback while preserving position and play/pause state.
+   * Uses generationId guard to prevent double audio or stale loads.
+   */
+  async switchQuality(preference: AudioQualityPreference): Promise<void> {
+    if (this.state.mode === "idle" || !this.state.activeRecord) return;
+    const record = this.state.activeRecord;
+    const resumeSec = this.audio.currentTime || this.state.currentTimeSec || 0;
+    const wasPlaying = !this.audio.paused && this.state.isPlaying;
+    const gen = ++this.generationId;
+
+    try {
+      const resolved = await this.resolveSource(record, preference);
+      if (gen !== this.generationId) {
+        resolved.revoke();
+        return;
+      }
+
+      // If the resolved URL is unchanged (e.g. track only has 1 available source), just update metadata cleanly!
+      if (resolved.url === this.activeLoadedUrl) {
+        resolved.revoke();
+        this.setState({ activeQuality: resolved.selectedQuality ?? null });
+        return;
+      }
+
+      this.stopAudioInternal();
+      this.activeRevoke = resolved.revoke;
+      this.activeLoadedUrl = resolved.url;
+      this.issueSpotifyPause();
+      this.syncVolumeFromSpotify();
+      this.setState({ isLoading: true, activeQuality: resolved.selectedQuality ?? null });
+
+      await this.loadWithFallbacks(resolved, gen);
+      if (gen !== this.generationId) {
+        this.stopAudioInternal();
+        return;
+      }
+
+      if (resumeSec > 0.2) {
+        this.audio.seek(resumeSec);
+      }
+      if (!wasPlaying) {
+        this.audio.pause();
+      }
+      this.issueSpotifyPause();
+      this.setState({
+        isLoading: false,
+        isPlaying: wasPlaying && !this.audio.paused,
+        currentTimeSec: this.audio.currentTime,
+        durationSec: this.audio.duration,
+        activeQuality: resolved.selectedQuality ?? null,
+        error: null,
+      });
+    } catch (err: unknown) {
+      if (gen !== this.generationId) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.handlePlaybackFailure(gen, `Ошибка переключения качества: ${msg}`);
+    }
+  }
+
   stopToIdle(): void {
     this.generationId++;
+    this.activeLoadedUrl = null;
     this.stopAudioInternal();
     this.setState({
       mode: "idle",
       activeRecord: null,
+      activeQuality: null,
       replacedSpotifyId: null,
       isLoading: false,
       isPlaying: false,

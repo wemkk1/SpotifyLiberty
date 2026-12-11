@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 3,
+  "app": "SpotifyLiberty",
+  "dbName": "LibertyDB",
+  "exportedAt": "2026-12-11T23:15:00.000Z",
+  "settings": {
+    "globalReplacementsEnabled": true,
+    "fallbackToSpotifyOnError": true,
+    "showActiveIndicator": true,
+    "remoteDbUrl": "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json",
+    "remoteDbAutoUpdate": true,
+    "remoteDbRefreshCooldownMin": 30,
+    "preferredAudioQuality": "auto",
+    "lyricsEnabled": true,
+    "lyricsOffsetMs": 0
+  },
+  "tracks": [
+    {
+      "id": "sp_5p2uCis4ErCQcVJbSXYnw9",
+      "spotifyTrackId": "5p2uCis4ErCQcVJbSXYnw9",
+      "spotifyUri": "spotify:track:5p2uCis4ErCQcVJbSXYnw9",
+      "spotifyMatchStatus": "verified",
+      "spotifyMatchReason": "Автоподтверждено (100%): точное название; исполнители совпадают; разница длительности 0 с",
+      "spotifyMatchCheckedAt": "2026-12-11T23:15:00.000Z",
+      "spotifyMatchManuallyConfirmed": false,
+      "spotifyMatchCandidates": [],
+      "title": "ЧП",
+      "artist": "Баста, GUF",
+      "album": "Баста / Гуф",
+      "version": "Оригинал",
+      "isrc": null,
+      "coverUrl": null,
+      "durationMs": 315173,
+      "sourceMeta": {
+        "title": "ЧП",
+        "artists": ["Баста", "GUF"],
+        "album": "Баста / Гуф",
+        "durationMs": 315170,
+        "isrc": null,
+        "version": "Оригинал",
+        "explicit": true
+      },
+      "spotifyMeta": {
+        "id": "5p2uCis4ErCQcVJbSXYnw9",
+        "uri": "spotify:track:5p2uCis4ErCQcVJbSXYnw9",
+        "title": "ЧП",
+        "artists": ["Баста", "GUF"],
+        "album": "Баста / Гуф",
+        "durationMs": 315173,
+        "isrc": null,
+        "explicit": true,
+        "url": "https://open.spotify.com/track/5p2uCis4ErCQcVJbSXYnw9"
+      },
+      "sourceType": "https_url",
+      "audioUrl": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/48591491.mp3",
+      "sources": [
+        {
+          "url": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/48591491.mp3",
+          "format": "mp3",
+          "bitrateKbps": 320,
+          "sampleRateHz": 44100,
+          "qualityTier": "high",
+          "label": "MP3 320 kbps",
+          "confirmed": true
+        }
+      ],
+      "lyrics": null,
+      "mediaKey": null,
+      "fileName": null,
+      "mimeType": "audio/mpeg",
+      "inLibrary": false,
+      "replacementEnabled": true,
+      "origin": "spotify-liberty-db",
+      "originUrl": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/48591491.mp3",
+      "createdAt": "2026-12-11T18:25:00.000Z",
+      "updatedAt": "2026-12-11T23:15:00.000Z"
+    },
+    {
+      "id": "sp_33OCMBzyKH1hOz6QikVZbx",
+      "spotifyTrackId": "33OCMBzyKH1hOz6QikVZbx",
+      "spotifyUri": "spotify:track:33OCMBzyKH1hOz6QikVZbx",
+      "spotifyMatchStatus": "verified",
+      "spotifyMatchReason": "Автоподтверждено (96%): точное название; исполнители совпадают",
+      "spotifyMatchCheckedAt": "2026-12-11T23:15:00.000Z",
+      "spotifyMatchManuallyConfirmed": false,
+      "spotifyMatchCandidates": [],
+      "title": "Холодное оружие",
+      "artist": "Sqwore, rizza",
+      "album": "Холодное оружие",
+      "version": "Оригинал",
+      "isrc": null,
+      "coverUrl": null,
+      "durationMs": 134100,
+      "sourceMeta": null,
+      "spotifyMeta": {
+        "id": "33OCMBzyKH1hOz6QikVZbx",
+        "uri": "spotify:track:33OCMBzyKH1hOz6QikVZbx",
+        "title": "Холодное оружие",
+        "artists": ["Sqwore", "rizza"],
+        "album": "Холодное оружие",
+        "durationMs": 134100,
+        "isrc": null,
+        "explicit": true,
+        "url": "https://open.spotify.com/track/33OCMBzyKH1hOz6QikVZbx"
+      },
+      "sourceType": "https_url",
+      "audioUrl": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/83215345.mp3",
+      "sources": [
+        {
+          "url": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/83215345.mp3",
+          "format": "mp3",
+          "bitrateKbps": 320,
+          "sampleRateHz": 44100,
+          "qualityTier": "high",
+          "label": "MP3 320 kbps",
+          "confirmed": true
+        }
+      ],
+      "lyrics": null,
+      "mediaKey": null,
+      "fileName": null,
+      "mimeType": "audio/mpeg",
+      "inLibrary": false,
+      "replacementEnabled": true,
+      "origin": "spotify-liberty-db",
+      "originUrl": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/83215345.mp3",
+      "createdAt": "2026-12-11T18:25:00.000Z",
+      "updatedAt": "2026-12-11T23:15:00.000Z"
+    }
+  ]
+}

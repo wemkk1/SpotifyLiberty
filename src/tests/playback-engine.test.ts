@@ -131,7 +131,6 @@ test("rapid track switch cancels stale async replacement load and prevents doubl
   const store = new LibertyDbStore(new MemoryStorage());
   store.addTrack({
     spotifyTrackId: SP_ID_A,
-    yandexTrackId: null,
     title: "Track A",
     artist: "Artist A",
     version: "Orig",
@@ -182,7 +181,6 @@ test("natural end respects Repeat One and advances Spotify otherwise", async () 
   const store = new LibertyDbStore(new MemoryStorage());
   store.addTrack({
     spotifyTrackId: SP_ID_A,
-    yandexTrackId: null,
     title: "Track A",
     artist: "Artist A",
     version: "Orig",
@@ -231,7 +229,6 @@ test("source error falls back to Spotify without infinite retry loop", async () 
   const store = new LibertyDbStore(new MemoryStorage());
   store.addTrack({
     spotifyTrackId: SP_ID_A,
-    yandexTrackId: null,
     title: "Missing File",
     artist: "Artist",
     version: "",
@@ -274,7 +271,6 @@ test("disabling replacement mid-playback stops custom audio and resumes Spotify"
   const store = new LibertyDbStore(new MemoryStorage());
   const rec = store.addTrack({
     spotifyTrackId: SP_ID_A,
-    yandexTrackId: null,
     title: "Track A",
     artist: "Artist A",
     version: "",
@@ -315,7 +311,6 @@ test("personal library plays tracks sequentially and yields if Spotify resumes",
   const store = new LibertyDbStore(new MemoryStorage());
   const t1 = store.addTrack({
     spotifyTrackId: null,
-    yandexTrackId: null,
     title: "Song 1",
     artist: "Оля Лукина",
     version: "",
@@ -333,7 +328,6 @@ test("personal library plays tracks sequentially and yields if Spotify resumes",
   });
   const t2 = store.addTrack({
     spotifyTrackId: null,
-    yandexTrackId: null,
     title: "Song 2",
     artist: "Оля Лукина",
     version: "",
@@ -383,7 +377,6 @@ test("pressing Play on a paused replaced track triggers replacement via onSpotif
   const store = new LibertyDbStore(new MemoryStorage());
   store.addTrack({
     spotifyTrackId: SP_ID_A,
-    yandexTrackId: "48591491",
     spotifyMatchStatus: "verified",
     title: "ЧП",
     artist: "Баста, Гуф",
@@ -423,4 +416,58 @@ test("pressing Play on a paused replaced track triggers replacement via onSpotif
   assert.equal(spotify.paused, true);
   assert.equal(audio.paused, false);
   assert.equal(audio.loadedUrl, "https://example.com/chp.mp3");
+});
+
+test("switchQuality switches source mid-playback preserving position and pause state without double audio", async () => {
+  const store = new LibertyDbStore(new MemoryStorage());
+  store.addTrack({
+    spotifyTrackId: SP_ID_A,
+    spotifyMatchStatus: "verified",
+    title: "ЧП",
+    artist: "Баста, Гуф",
+    version: "Оригинал",
+    coverUrl: null,
+    durationMs: 315000,
+    sourceType: "https_url",
+    audioUrl: "https://example.com/chp-320.mp3",
+    sources: [
+      { id: "high", url: "https://example.com/chp-320.mp3", format: "MP3", bitrateKbps: 320, sampleRateHz: 44100, qualityTier: "high", confirmed: true, label: "MP3 • 320 kbps" },
+      { id: "lossless", url: "https://example.com/chp.flac", format: "FLAC", bitrateKbps: 950, sampleRateHz: 44100, qualityTier: "lossless", confirmed: true, label: "FLAC • 44.1 kHz" },
+    ],
+    mediaKey: null,
+    fileName: null,
+    mimeType: null,
+    inLibrary: false,
+    replacementEnabled: true,
+    origin: "manual",
+    originUrl: null,
+  });
+
+  const audio = new MockAudio();
+  const spotify = new MockSpotify();
+  const engine = new PlaybackEngine(store, audio, spotify, async (r, pref) => {
+    const src = pref === "lossless" ? r.sources[1] : r.sources[0];
+    return { url: src.url, revoke: () => {} };
+  });
+
+  store.updateSettings({ preferredAudioQuality: "high" });
+  spotify.track = { uri: `spotify:track:${SP_ID_A}`, playbackId: "p1", title: "ЧП", artist: "Баста, Гуф", isPaused: false };
+  await engine.onSpotifySongChange(spotify.track);
+  audio.seek(77);
+  assert.equal(audio.loadedUrl, "https://example.com/chp-320.mp3");
+
+  // Switch quality to lossless mid-playback -> preserves position 77s and playing state, Spotify stays paused!
+  await engine.switchQuality("lossless");
+  assert.equal(audio.loadedUrl, "https://example.com/chp.flac");
+  assert.equal(audio.currentTime, 77);
+  assert.equal(audio.paused, false);
+  assert.equal(spotify.paused, true);
+
+  // Pause then switch back to high -> preserves paused state!
+  engine.togglePlay();
+  assert.equal(audio.paused, true);
+  await engine.switchQuality("high");
+  assert.equal(audio.loadedUrl, "https://example.com/chp-320.mp3");
+  assert.equal(audio.currentTime, 77);
+  assert.equal(audio.paused, true);
 });

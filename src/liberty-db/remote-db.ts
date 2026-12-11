@@ -1,10 +1,11 @@
 import { isYandexTrackId, parseSpotifyTrackInput, validateHttpsAudioUrl } from "./parser";
-import type { LibertyTrackRecord } from "./types";
+import { formatVariantLabel, inferFormatFromUrl, inferTier } from "./quality";
+import type { AudioSourceVariant, LibertyTrackRecord, LyricsSourceConfig } from "./types";
 
-export const REMOTE_LIBERTY_DB_SCHEMA_VERSION = 1 as const;
+export const REMOTE_LIBERTY_DB_SCHEMA_VERSION = 2 as const;
 export const DEFAULT_REMOTE_LIBERTY_DB_URL =
   "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json";
-export const REMOTE_DB_CACHE_KEY = "spotify-liberty:remote-db-cache:v1";
+export const REMOTE_DB_CACHE_KEY = "spotify-liberty:remote-db-cache:v2";
 export const DEFAULT_REFRESH_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 
 export interface RemoteDbVerificationInfo {
@@ -17,19 +18,20 @@ export interface RemoteDbVerificationInfo {
 export interface RemoteDbEntry {
   spotifyTrackId: string;
   spotifyUri: string;
-  yandexTrackId: string | null;
   title: string;
   artists: string[];
   album: string | null;
   version: string;
   durationMs: number | null;
   audioUrl: string;
+  sources: AudioSourceVariant[];
+  lyrics: LyricsSourceConfig | null;
   origin: string;
   verification: RemoteDbVerificationInfo;
 }
 
 export interface RemoteDbPayload {
-  schemaVersion: typeof REMOTE_LIBERTY_DB_SCHEMA_VERSION;
+  schemaVersion: 1 | 2;
   dbName: "SpotifyLibertyDB";
   generatedAt: string;
   sourceAttribution?: {
@@ -39,7 +41,8 @@ export interface RemoteDbPayload {
   };
   stats?: {
     sourceTotal: number;
-    verifiedTracks: number;
+    verifiedSourceTracks?: number;
+    verifiedTracks?: number;
     activeSpotifyIds: number;
     ambiguous: number;
     notFound: number;
@@ -67,8 +70,81 @@ export interface RemoteDbValidationResult {
   error?: string;
 }
 
+function parseRemoteSources(rawSources: unknown, primaryUrl: string): AudioSourceVariant[] {
+  const out: AudioSourceVariant[] = [];
+  if (Array.isArray(rawSources)) {
+    for (let i = 0; i < rawSources.length; i++) {
+      const s = rawSources[i];
+      if (!s || typeof s !== "object") continue;
+      const rec = s as Record<string, unknown>;
+      const urlCheck = validateHttpsAudioUrl(typeof rec.url === "string" ? rec.url : null);
+      if (!urlCheck.valid || !urlCheck.normalized) continue;
+      const format =
+        typeof rec.format === "string" && rec.format.trim()
+          ? rec.format.trim().toUpperCase()
+          : inferFormatFromUrl(urlCheck.normalized);
+      const bitrateKbps =
+        typeof rec.bitrateKbps === "number" && Number.isFinite(rec.bitrateKbps) ? rec.bitrateKbps : null;
+      const sampleRateHz =
+        typeof rec.sampleRateHz === "number" && Number.isFinite(rec.sampleRateHz) ? rec.sampleRateHz : null;
+      const qualityTier =
+        rec.qualityTier === "lossless" ||
+        rec.qualityTier === "high" ||
+        rec.qualityTier === "standard" ||
+        rec.qualityTier === "low"
+          ? rec.qualityTier
+          : inferTier(format, bitrateKbps);
+      const confirmed = Boolean(rec.confirmed);
+      out.push({
+        id: typeof rec.id === "string" && rec.id ? rec.id : `src_${i}`,
+        url: urlCheck.normalized,
+        format,
+        bitrateKbps,
+        sampleRateHz,
+        qualityTier,
+        confirmed,
+        label:
+          typeof rec.label === "string" && rec.label.trim()
+            ? rec.label.trim()
+            : formatVariantLabel({ format, bitrateKbps, sampleRateHz, confirmed }),
+      });
+    }
+  }
+
+  if (out.length === 0) {
+    const format = inferFormatFromUrl(primaryUrl);
+    const tier = inferTier(format, null);
+    out.push({
+      id: "primary",
+      url: primaryUrl,
+      format,
+      bitrateKbps: null,
+      sampleRateHz: null,
+      qualityTier: tier,
+      confirmed: false,
+      label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false }),
+    });
+  }
+  return out;
+}
+
+function parseRemoteLyrics(raw: unknown): LyricsSourceConfig | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  let url: string | null = null;
+  if (typeof r.url === "string" && r.url.trim()) {
+    const check = validateHttpsAudioUrl(r.url);
+    if (check.valid && check.normalized) url = check.normalized;
+  }
+  const inlineText = typeof r.inlineText === "string" && r.inlineText.trim() ? r.inlineText : null;
+  if (!url && !inlineText) return null;
+  const format = r.format === "lrc" || r.format === "json" || r.format === "text" ? r.format : "lrc";
+  const offsetMs = typeof r.offsetMs === "number" && Number.isFinite(r.offsetMs) ? r.offsetMs : 0;
+  return { url, format, offsetMs, inlineText };
+}
+
 /**
- * Strictly validates a remote SpotifyLibertyDB JSON document.
+ * Strictly validates a remote SpotifyLibertyDB JSON document (v1 or v2, Spotify Track ID only).
  * Rejects malformed or unsupported payloads so the previous valid cache is never overwritten.
  */
 export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult {
@@ -77,7 +153,7 @@ export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult 
   }
 
   const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== REMOTE_LIBERTY_DB_SCHEMA_VERSION) {
+  if (obj.schemaVersion !== 1 && obj.schemaVersion !== REMOTE_LIBERTY_DB_SCHEMA_VERSION) {
     return {
       valid: false,
       activeCount: 0,
@@ -142,18 +218,21 @@ export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult 
       ? r.artists.map((a) => String(a || "").trim()).filter(Boolean)
       : [];
 
+    const sources = parseRemoteSources(r.sources, urlCheck.normalized);
+    const lyrics = parseRemoteLyrics(r.lyrics);
+
     cleanTracks[parsedSp.id] = {
       spotifyTrackId: parsedSp.id,
       spotifyUri: parsedSp.uri,
-      yandexTrackId:
-        typeof r.yandexTrackId === "string" && r.yandexTrackId.trim() ? r.yandexTrackId.trim() : null,
       title,
       artists,
       album: typeof r.album === "string" && r.album.trim() ? r.album.trim() : null,
       version: typeof r.version === "string" ? r.version.trim() : "Оригинал",
       durationMs: typeof r.durationMs === "number" && Number.isFinite(r.durationMs) ? r.durationMs : null,
       audioUrl: urlCheck.normalized,
-      origin: typeof r.origin === "string" ? r.origin : "ym-liberty-db",
+      sources,
+      lyrics,
+      origin: typeof r.origin === "string" ? r.origin : "spotify-liberty-db",
       verification: {
         status: "verified",
         score: typeof ver.score === "number" ? ver.score : 1,
@@ -178,7 +257,7 @@ export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult 
     activeCount,
     invalidSkipped,
     payload: {
-      schemaVersion: REMOTE_LIBERTY_DB_SCHEMA_VERSION,
+      schemaVersion: obj.schemaVersion as 1 | 2,
       dbName: "SpotifyLibertyDB",
       generatedAt: typeof obj.generatedAt === "string" ? obj.generatedAt : new Date().toISOString(),
       sourceAttribution: obj.sourceAttribution as RemoteDbPayload["sourceAttribution"],
@@ -188,16 +267,11 @@ export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult 
   };
 }
 
-/**
- * Converts a verified remote SpotifyLibertyDB entry into a runtime LibertyTrackRecord
- * for PlaybackEngine consumption (without polluting user's personal records).
- */
 export function remoteEntryToTrackRecord(entry: RemoteDbEntry): LibertyTrackRecord {
   return {
     id: `remote_${entry.spotifyTrackId}`,
     spotifyTrackId: entry.spotifyTrackId,
     spotifyUri: entry.spotifyUri,
-    yandexTrackId: entry.yandexTrackId,
     spotifyMatchStatus: "verified",
     spotifyMatchReason: entry.verification.reason,
     spotifyMatchCheckedAt: entry.verification.checkedAt || null,
@@ -214,12 +288,15 @@ export function remoteEntryToTrackRecord(entry: RemoteDbEntry): LibertyTrackReco
     spotifyMeta: null,
     sourceType: "https_url",
     audioUrl: entry.audioUrl,
+    sources: entry.sources,
+    preferredQuality: null,
+    lyrics: entry.lyrics,
     mediaKey: null,
     fileName: null,
     mimeType: null,
     inLibrary: false,
     replacementEnabled: true,
-    origin: "ym-liberty-db",
+    origin: "spotify-liberty-db",
     originUrl: entry.audioUrl,
     createdAt: entry.verification.checkedAt || "",
     updatedAt: entry.verification.checkedAt || "",
@@ -327,11 +404,11 @@ export class RemoteLibertyDbClient {
     return !Number.isFinite(age) || age >= cooldownMs;
   }
 
-  /**
-   * Fetches and validates the remote SpotifyLibertyDB JSON.
-   * On network failure or corrupted JSON, preserves the last valid cached database untouched.
-   */
-  async refresh(url: string, force = false, cooldownMs = DEFAULT_REFRESH_COOLDOWN_MS): Promise<{
+  async refresh(
+    url: string,
+    force = false,
+    cooldownMs = DEFAULT_REFRESH_COOLDOWN_MS
+  ): Promise<{
     ok: boolean;
     updated: boolean;
     message: string;
@@ -351,39 +428,53 @@ export class RemoteLibertyDbClient {
       };
     }
 
-    try {
-      const sep = urlCheck.normalized.includes("?") ? "&" : "?";
-      const resp = await this.fetcher(`${urlCheck.normalized}${sep}t=${Date.now()}`);
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      const raw = await resp.json();
-      const validation = validateRemoteLibertyDb(raw);
-      if (!validation.valid || !validation.payload) {
-        throw new Error(validation.error || "Некорректная схема JSON.");
-      }
-
-      this.state = {
-        url: urlCheck.normalized,
-        schemaVersion: validation.payload.schemaVersion,
-        generatedAt: validation.payload.generatedAt,
-        fetchedAt: new Date().toISOString(),
-        activeCount: validation.activeCount,
-        invalidSkipped: validation.invalidSkipped,
-        lastError: null,
-        tracks: validation.payload.tracks,
-      };
-      this.saveCache();
-      return {
-        ok: true,
-        updated: true,
-        message: `SpotifyLibertyDB обновлена: ${validation.activeCount} проверенных замен.`,
-      };
-    } catch (err: unknown) {
-      const msg = `Ошибка обновления SpotifyLibertyDB (${err instanceof Error ? err.message : String(err)}). Сохранён последний корректный кеш (${this.state.activeCount} замен).`;
-      this.state = { ...this.state, lastError: msg };
-      this.saveCache();
-      return { ok: false, updated: false, message: msg };
+    const candidates: string[] = [urlCheck.normalized];
+    const ghRawMatch = urlCheck.normalized.match(
+      /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.+)$/
+    );
+    if (ghRawMatch) {
+      const [, owner, repo, branch, filePath] = ghRawMatch;
+      candidates.push(`https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`);
     }
+
+    let lastErr: unknown = null;
+    for (const candidateUrl of candidates) {
+      try {
+        const sep = candidateUrl.includes("?") ? "&" : "?";
+        const resp = await this.fetcher(`${candidateUrl}${sep}t=${Date.now()}`);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const raw = await resp.json();
+        const validation = validateRemoteLibertyDb(raw);
+        if (!validation.valid || !validation.payload) {
+          throw new Error(validation.error || "Некорректная схема JSON.");
+        }
+
+        this.state = {
+          url: urlCheck.normalized,
+          schemaVersion: validation.payload.schemaVersion,
+          generatedAt: validation.payload.generatedAt,
+          fetchedAt: new Date().toISOString(),
+          activeCount: validation.activeCount,
+          invalidSkipped: validation.invalidSkipped,
+          lastError: null,
+          tracks: validation.payload.tracks,
+        };
+        this.saveCache();
+        return {
+          ok: true,
+          updated: true,
+          message: `SpotifyLibertyDB v${validation.payload.schemaVersion} обновлена: ${validation.activeCount} проверенных замен.`,
+        };
+      } catch (err: unknown) {
+        lastErr = err;
+      }
+    }
+
+    const msg = `Ошибка обновления SpotifyLibertyDB (${lastErr instanceof Error ? lastErr.message : String(lastErr)}). Сохранён последний корректный кеш (${this.state.activeCount} замен).`;
+    this.state = { ...this.state, lastError: msg };
+    this.saveCache();
+    return { ok: false, updated: false, message: msg };
   }
 }

@@ -1,23 +1,40 @@
 import { checkRecordSource, pickLocalAudioFile } from "../../liberty-db/media-storage";
 import { isYandexTrackId, parseSpotifyTrackInput, validateCoverUrl, validateHttpsAudioUrl } from "../../liberty-db/parser";
+import { QUALITY_LABELS } from "../../liberty-db/quality";
 import {
-  PublicYandexMetadataClient,
   SpicetifyCatalogClient,
   verifyTrackRecordAgainstSpotify,
   type RecheckBatchStats,
 } from "../../liberty-db/spotify-verifier";
 import type { LibertyDbStore } from "../../liberty-db/store";
-import type { AudioSourceType, LibertyTrackRecord, SpotifyMatchStatus } from "../../liberty-db/types";
+import type {
+  AudioQualityPreference,
+  AudioSourceType,
+  FontPresetId,
+  LibertyTrackRecord,
+  LyricsSourceConfig,
+  SpotifyMatchStatus,
+  ThemePresetId,
+} from "../../liberty-db/types";
 import type { PlaybackEngine } from "../playback-engine";
 import { readSpicetifyTrackSnapshot } from "../sp-bridge";
+import {
+  ACCENT_SWATCHES,
+  computeContrastRatio,
+  FONT_PRESETS,
+  getPresetById,
+  importCustomFontFile,
+  isValidHexColor,
+  pickReadableForeground,
+  THEME_PRESETS,
+} from "./appearance-manager";
 
-type PanelTab = "replacements" | "library" | "import_export" | "settings";
+type PanelTab = "replacements" | "library" | "appearance" | "import_export" | "settings";
 type LibrarySort = "newest" | "title" | "artist";
 
 interface FormDraft {
   editingId: string | null;
   spotifyInput: string;
-  yandexTrackId: string;
   title: string;
   artist: string;
   album: string;
@@ -26,6 +43,9 @@ interface FormDraft {
   coverUrl: string;
   sourceType: AudioSourceType;
   audioUrl: string;
+  lyricsUrl: string;
+  lyricsFormat: "lrc" | "json" | "text";
+  lyricsOffsetMs: string;
   mediaKey: string | null;
   fileName: string | null;
   mimeType: string | null;
@@ -34,19 +54,6 @@ interface FormDraft {
   origin: LibertyTrackRecord["origin"];
   originUrl: string | null;
 }
-
-const KNOWN_YM_SAMPLES: Record<
-  string,
-  { title: string; artist: string; album?: string; durationMs?: number; version?: string }
-> = {
-  "48591491": { title: "ЧП", artist: "Баста, GUF", album: "Баста / Гуф", durationMs: 315170, version: "Оригинал" },
-  "48592076": { title: "Але, это Пакистан", artist: "АК-47", version: "YM Liberty" },
-  "48592086": { title: "Кругом тонирован", artist: "АК-47", version: "YM Liberty" },
-  "63607783": { title: "Если чё", artist: "4К", version: "YM Liberty" },
-  "63607788": { title: "Милиция", artist: "4К", version: "YM Liberty" },
-  "83215345": { title: "Холодное оружие", artist: "Sqwore, rizza", version: "YM Liberty" },
-  "97345805": { title: "Холодное оружие (Remix)", artist: "Sqwore, TREEPSIDE", version: "YM Liberty" },
-};
 
 function statusLabel(status: SpotifyMatchStatus): { text: string; cls: string } {
   switch (status) {
@@ -77,7 +84,6 @@ function makeEmptyDraft(forLibrary: boolean, presetSpotifyUri?: string): FormDra
   return {
     editingId: null,
     spotifyInput: presetSpotifyUri || "",
-    yandexTrackId: "",
     title: "",
     artist: "",
     album: "",
@@ -86,6 +92,9 @@ function makeEmptyDraft(forLibrary: boolean, presetSpotifyUri?: string): FormDra
     coverUrl: "",
     sourceType: "local_handle",
     audioUrl: "",
+    lyricsUrl: "",
+    lyricsFormat: "lrc",
+    lyricsOffsetMs: "0",
     mediaKey: null,
     fileName: null,
     mimeType: null,
@@ -100,7 +109,6 @@ function recordToDraft(r: LibertyTrackRecord): FormDraft {
   return {
     editingId: r.id,
     spotifyInput: r.spotifyUri || r.spotifyTrackId || "",
-    yandexTrackId: r.yandexTrackId || "",
     title: r.title,
     artist: r.artist,
     album: r.album || "",
@@ -109,6 +117,9 @@ function recordToDraft(r: LibertyTrackRecord): FormDraft {
     coverUrl: r.coverUrl || "",
     sourceType: r.sourceType,
     audioUrl: r.audioUrl || "",
+    lyricsUrl: r.lyrics?.url || "",
+    lyricsFormat: r.lyrics?.format || "lrc",
+    lyricsOffsetMs: String(r.lyrics?.offsetMs ?? 0),
     mediaKey: r.mediaKey,
     fileName: r.fileName,
     mimeType: r.mimeType,
@@ -123,7 +134,6 @@ export class LibertyPanel {
   private store: LibertyDbStore;
   private engine: PlaybackEngine;
   private spotifyCatalog = new SpicetifyCatalogClient();
-  private yandexMeta = new PublicYandexMetadataClient();
   private overlay: HTMLDivElement | null = null;
   private activeTab: PanelTab = "replacements";
   private searchQuery = "";
@@ -133,7 +143,6 @@ export class LibertyPanel {
   private busy = false;
   private batchAbort: AbortController | null = null;
   private batchProgress: string | null = null;
-  private ymFilterInput = "";
   private unsubStore: (() => void) | null = null;
   private unsubEngine: (() => void) | null = null;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -164,7 +173,7 @@ export class LibertyPanel {
       this.overlay.className = "sl-overlay";
       this.overlay.setAttribute("role", "dialog");
       this.overlay.setAttribute("aria-modal", "true");
-      this.overlay.setAttribute("aria-label", "SpotifyLiberty — управление заменами и библиотекой");
+      this.overlay.setAttribute("aria-label", "SpotifyLiberty — управление заменами, оформлением и библиотекой");
       this.overlay.addEventListener("click", (e) => {
         if (e.target === this.overlay) this.close();
       });
@@ -187,7 +196,7 @@ export class LibertyPanel {
         if (!this.draft) this.render();
       });
       this.unsubEngine = this.engine.subscribe(() => {
-        if (!this.draft) this.render();
+        if (!this.draft && this.activeTab !== "appearance") this.render();
       });
     }
 
@@ -216,11 +225,11 @@ export class LibertyPanel {
     this.statusMessage = { ok: true, text: `Проверка Spotify ID для «${rec.title}»…` };
     this.render();
     try {
-      const res = await verifyTrackRecordAgainstSpotify(rec, this.spotifyCatalog, this.yandexMeta);
+      const res = await verifyTrackRecordAgainstSpotify(rec, this.spotifyCatalog);
       this.store.applyVerificationResult(rec.id, res);
       this.statusMessage = {
         ok: res.spotifyMatchStatus === "verified",
-        text: `${res.enrichedTitle || rec.title}: ${res.spotifyMatchReason}`,
+        text: `${rec.title}: ${res.spotifyMatchReason}`,
       };
       if (res.spotifyMatchStatus === "verified") {
         const snap = readSpicetifyTrackSnapshot();
@@ -250,7 +259,7 @@ export class LibertyPanel {
       cancelled: false,
     };
     if (targets.length === 0) {
-      this.statusMessage = { ok: true, text: "Нет записей для перепроверки." };
+      this.statusMessage = { ok: true, text: "Нет локальных записей для перепроверки." };
       this.render();
       return stats;
     }
@@ -275,12 +284,7 @@ export class LibertyPanel {
         this.render();
 
         try {
-          const res = await verifyTrackRecordAgainstSpotify(
-            fresh,
-            this.spotifyCatalog,
-            this.yandexMeta,
-            abort.signal
-          );
+          const res = await verifyTrackRecordAgainstSpotify(fresh, this.spotifyCatalog, abort.signal);
           this.store.applyVerificationResult(fresh.id, res);
           stats.processed++;
           if (res.spotifyMatchStatus === "verified") stats.verified++;
@@ -320,7 +324,6 @@ export class LibertyPanel {
     const modal = document.createElement("div");
     modal.className = "sl-modal";
 
-    // Header
     const header = document.createElement("div");
     header.className = "sl-header";
 
@@ -338,7 +341,7 @@ export class LibertyPanel {
     badge.className = settings.globalReplacementsEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
     badge.textContent =
       engState.mode === "replacement"
-        ? "Замена играет"
+        ? `Замена играет${engState.activeQuality ? ` • ${engState.activeQuality.variant.label}` : ""}`
         : engState.mode === "library"
           ? "Играет библиотека"
           : settings.globalReplacementsEnabled
@@ -356,7 +359,6 @@ export class LibertyPanel {
     header.appendChild(closeBtn);
     modal.appendChild(header);
 
-    // Tabs
     const tabs = document.createElement("div");
     tabs.className = "sl-tabs";
     tabs.setAttribute("role", "tablist");
@@ -366,6 +368,7 @@ export class LibertyPanel {
         label: `Замены (${this.store.getReplacements().length + this.store.getRemoteDb().getState().activeCount})`,
       },
       { id: "library", label: `Личная библиотека (${this.store.getLibraryTracks().length})` },
+      { id: "appearance", label: "Оформление" },
       { id: "import_export", label: "Импорт / Экспорт" },
       { id: "settings", label: "Настройки" },
     ];
@@ -387,7 +390,6 @@ export class LibertyPanel {
     }
     modal.appendChild(tabs);
 
-    // Body
     const body = document.createElement("div");
     body.className = "sl-body";
     body.setAttribute("role", "tabpanel");
@@ -441,6 +443,8 @@ export class LibertyPanel {
       this.renderReplacementsTab(body);
     } else if (this.activeTab === "library") {
       this.renderLibraryTab(body);
+    } else if (this.activeTab === "appearance") {
+      this.renderAppearanceTab(body);
     } else if (this.activeTab === "import_export") {
       this.renderImportExportTab(body);
     } else {
@@ -469,9 +473,7 @@ export class LibertyPanel {
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.checked = settings.globalReplacementsEnabled;
-    cb.onchange = () => {
-      this.store.updateSettings({ globalReplacementsEnabled: cb.checked });
-    };
+    cb.onchange = () => this.store.updateSettings({ globalReplacementsEnabled: cb.checked });
     globalSwitch.appendChild(cb);
     globalSwitch.appendChild(document.createTextNode("Автозамена"));
     toolbar.appendChild(globalSwitch);
@@ -479,7 +481,7 @@ export class LibertyPanel {
     const search = document.createElement("input");
     search.type = "search";
     search.className = "sl-input sl-input-grow";
-    search.placeholder = "Поиск по названию, исполнителю, Spotify или Яндекс ID…";
+    search.placeholder = "Поиск по названию, исполнителю или Spotify Track ID…";
     search.value = this.searchQuery;
     search.setAttribute("data-sl-focus", "search-replacements");
     search.oninput = () => {
@@ -492,10 +494,8 @@ export class LibertyPanel {
     recheckAllBtn.type = "button";
     recheckAllBtn.className = "sl-btn";
     recheckAllBtn.disabled = this.busy;
-    recheckAllBtn.textContent = "Перепроверить Spotify ID (вся база)";
-    recheckAllBtn.onclick = () => {
-      void this.recheckAllRecords();
-    };
+    recheckAllBtn.textContent = "Перепроверить Spotify ID";
+    recheckAllBtn.onclick = () => void this.recheckAllRecords();
     toolbar.appendChild(recheckAllBtn);
 
     const addBtn = document.createElement("button");
@@ -543,7 +543,7 @@ export class LibertyPanel {
 
     const remoteHead = document.createElement("strong");
     remoteHead.style.fontSize = "13px";
-    remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} • Активных проверенных замен: ${remoteState.activeCount}`;
+    remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} • Проверенных Spotify-замен: ${remoteState.activeCount}`;
     remoteInfo.appendChild(remoteHead);
 
     const remoteSub = document.createElement("div");
@@ -584,6 +584,39 @@ export class LibertyPanel {
     remoteRow.appendChild(refreshDbBtn);
     remoteCard.appendChild(remoteRow);
     body.appendChild(remoteCard);
+
+    // Active playback quality banner when replacement is playing
+    if (engState.mode === "replacement" && engState.activeQuality) {
+      const qCard = document.createElement("div");
+      qCard.className = "sl-card";
+      const qRow = document.createElement("div");
+      qRow.className = "sl-toolbar";
+      qRow.style.justifyContent = "space-between";
+
+      const qText = document.createElement("div");
+      qText.className = "sl-hint";
+      qText.textContent = `Сейчас играет: ${engState.activeRecord?.title || ""} • Фактическое качество: ${engState.activeQuality.variant.label} (${engState.activeQuality.reason})`;
+      qRow.appendChild(qText);
+
+      const qSel = document.createElement("select");
+      qSel.className = "sl-select";
+      qSel.setAttribute("aria-label", "Качество текущего трека");
+      for (const key of ["auto", "lossless", "high", "standard", "low"] as AudioQualityPreference[]) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = QUALITY_LABELS[key];
+        opt.selected = settings.preferredAudioQuality === key;
+        qSel.appendChild(opt);
+      }
+      qSel.onchange = () => {
+        const nextPref = qSel.value as AudioQualityPreference;
+        this.store.updateSettings({ preferredAudioQuality: nextPref });
+        void this.engine.switchQuality(nextPref);
+      };
+      qRow.appendChild(qSel);
+      qCard.appendChild(qRow);
+      body.appendChild(qCard);
+    }
 
     // Suggestions for currently playing Spotify track
     if (engState.suggestions.length > 0 && engState.currentSpotifyMeta?.spotifyTrackId) {
@@ -630,8 +663,7 @@ export class LibertyPanel {
       return (
         r.title.toLowerCase().includes(q) ||
         r.artist.toLowerCase().includes(q) ||
-        (r.spotifyTrackId && r.spotifyTrackId.toLowerCase().includes(q)) ||
-        (r.yandexTrackId && r.yandexTrackId.toLowerCase().includes(q))
+        (r.spotifyTrackId && r.spotifyTrackId.toLowerCase().includes(q))
       );
     });
 
@@ -650,8 +682,7 @@ export class LibertyPanel {
         return (
           e.title.toLowerCase().includes(q) ||
           e.artists.join(", ").toLowerCase().includes(q) ||
-          e.spotifyTrackId.toLowerCase().includes(q) ||
-          (e.yandexTrackId && e.yandexTrackId.toLowerCase().includes(q))
+          e.spotifyTrackId.toLowerCase().includes(q)
         );
       });
 
@@ -702,12 +733,13 @@ export class LibertyPanel {
       b2.title = entry.spotifyUri;
       meta.appendChild(b2);
 
-      if (entry.yandexTrackId) {
+      if (entry.sources.length > 0) {
         const b3 = document.createElement("span");
         b3.className = "sl-badge sl-badge-muted";
-        b3.textContent = `YM: ${entry.yandexTrackId}`;
+        b3.textContent = entry.sources[0].label;
         meta.appendChild(b3);
       }
+
       info.appendChild(meta);
       rRow.appendChild(info);
 
@@ -721,7 +753,6 @@ export class LibertyPanel {
       disableBtn.onclick = () => {
         this.store.addTrack({
           spotifyTrackId: entry.spotifyTrackId,
-          yandexTrackId: entry.yandexTrackId,
           spotifyMatchStatus: "verified",
           spotifyMatchReason: "Отключено пользователем (приоритет над SpotifyLibertyDB).",
           spotifyMatchManuallyConfirmed: true,
@@ -733,12 +764,14 @@ export class LibertyPanel {
           durationMs: entry.durationMs,
           sourceType: "https_url",
           audioUrl: entry.audioUrl,
+          sources: entry.sources,
+          lyrics: entry.lyrics,
           mediaKey: null,
           fileName: null,
           mimeType: null,
           inLibrary: false,
           replacementEnabled: false,
-          origin: "ym-liberty-db",
+          origin: "spotify-liberty-db",
           originUrl: entry.audioUrl,
         });
       };
@@ -804,7 +837,6 @@ export class LibertyPanel {
       if (!picked) return;
       this.store.addTrack({
         spotifyTrackId: null,
-        yandexTrackId: null,
         title: picked.title,
         artist: picked.artist,
         version: "",
@@ -855,70 +887,11 @@ export class LibertyPanel {
       playAllBtn.type = "button";
       playAllBtn.className = "sl-btn";
       playAllBtn.textContent = "▶ Играть все";
-      playAllBtn.onclick = () => {
-        void this.engine.playLibraryTracks(list, 0);
-      };
+      playAllBtn.onclick = () => void this.engine.playLibraryTracks(list, 0);
       toolbar.appendChild(playAllBtn);
     }
 
     body.appendChild(toolbar);
-
-    // Centralized SpotifyLibertyDB status & manual refresh card
-    const remoteState = this.store.getRemoteDb().getState();
-    const remoteCard = document.createElement("div");
-    remoteCard.className = "sl-card";
-    const remoteRow = document.createElement("div");
-    remoteRow.className = "sl-toolbar";
-    remoteRow.style.justifyContent = "space-between";
-
-    const remoteInfo = document.createElement("div");
-    remoteInfo.style.display = "flex";
-    remoteInfo.style.flexDirection = "column";
-    remoteInfo.style.gap = "2px";
-
-    const remoteHead = document.createElement("strong");
-    remoteHead.style.fontSize = "13px";
-    remoteHead.textContent = `SpotifyLibertyDB ${remoteState.schemaVersion ? `v${remoteState.schemaVersion}` : ""} • Активных проверенных замен: ${remoteState.activeCount}`;
-    remoteInfo.appendChild(remoteHead);
-
-    const remoteSub = document.createElement("div");
-    remoteSub.className = "sl-hint";
-    const updatedStr = remoteState.fetchedAt
-      ? new Date(remoteState.fetchedAt).toLocaleString("ru-RU")
-      : "ещё не загружалась";
-    remoteSub.textContent = `Обновлено: ${updatedStr} • Пользовательские записи имеют приоритет над удалённой базой`;
-    remoteInfo.appendChild(remoteSub);
-
-    if (remoteState.lastError) {
-      const errHint = document.createElement("div");
-      errHint.className = "sl-hint";
-      errHint.style.color = "#fca5a5";
-      errHint.textContent = remoteState.lastError;
-      remoteInfo.appendChild(errHint);
-    }
-
-    remoteRow.appendChild(remoteInfo);
-
-    const refreshDbBtn = document.createElement("button");
-    refreshDbBtn.type = "button";
-    refreshDbBtn.className = "sl-btn sl-btn-sm";
-    refreshDbBtn.disabled = this.busy;
-    refreshDbBtn.textContent = "Обновить базу";
-    refreshDbBtn.onclick = async () => {
-      this.busy = true;
-      this.statusMessage = { ok: true, text: "Обновление SpotifyLibertyDB…" };
-      this.render();
-      try {
-        const res = await this.store.refreshRemoteDb(true);
-        this.statusMessage = { ok: res.ok, text: res.message };
-      } finally {
-        this.busy = false;
-        this.render();
-      }
-    };
-    remoteRow.appendChild(refreshDbBtn);
-    remoteCard.appendChild(remoteRow);
-    body.appendChild(remoteCard);
 
     if (list.length === 0) {
       const empty = document.createElement("div");
@@ -936,6 +909,363 @@ export class LibertyPanel {
       listEl.appendChild(this.renderTrackRow(list[i], "library", list, i));
     }
     body.appendChild(listEl);
+  }
+
+  private renderAppearanceTab(body: HTMLElement): void {
+    const ap = this.store.getSettings().appearance;
+    const p = ap.palette;
+    const textContrast = computeContrastRatio(p.text, p.bg);
+    const accentFg = pickReadableForeground(p.accent);
+    const accentContrast = computeContrastRatio(p.accent, accentFg);
+
+    // 1. Live Preview Card
+    const previewCard = document.createElement("div");
+    previewCard.className = "sl-preview-box";
+    previewCard.style.background = p.surface;
+    previewCard.style.color = p.text;
+    previewCard.style.fontSize = `${ap.fontSizePx}px`;
+    previewCard.style.fontWeight = String(ap.fontWeight);
+
+    const prevHead = document.createElement("div");
+    prevHead.style.display = "flex";
+    prevHead.style.justifyContent = "space-between";
+    prevHead.style.alignItems = "center";
+    prevHead.style.gap = "8px";
+    const prevTitle = document.createElement("strong");
+    prevTitle.textContent = "Предпросмотр • SpotifyLiberty 0123456789";
+    prevHead.appendChild(prevTitle);
+
+    const contrastBadge = document.createElement("span");
+    contrastBadge.className = textContrast >= 4.5 ? "sl-badge" : "sl-badge sl-badge-warn";
+    contrastBadge.textContent = `Контраст текста ${textContrast}:1 ${textContrast >= 4.5 ? "AA ✓" : "⚠"} • Акцент ${accentContrast}:1`;
+    prevHead.appendChild(contrastBadge);
+    previewCard.appendChild(prevHead);
+
+    const prevSub = document.createElement("div");
+    prevSub.style.color = p.subtext;
+    prevSub.textContent =
+      "Кириллица: Съешь ещё этих мягких французских булок. English: The quick brown fox 320 kbps 44.1 kHz.";
+    previewCard.appendChild(prevSub);
+
+    const prevBtns = document.createElement("div");
+    prevBtns.className = "sl-toolbar";
+    const samplePrimary = document.createElement("button");
+    samplePrimary.type = "button";
+    samplePrimary.className = "sl-btn sl-btn-primary sl-btn-sm";
+    samplePrimary.textContent = "Активная кнопка";
+    prevBtns.appendChild(samplePrimary);
+
+    const sampleDisabled = document.createElement("button");
+    sampleDisabled.type = "button";
+    sampleDisabled.className = "sl-btn sl-btn-sm";
+    sampleDisabled.disabled = true;
+    sampleDisabled.textContent = "Отключённая";
+    prevBtns.appendChild(sampleDisabled);
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "sl-btn sl-btn-danger sl-btn-sm";
+    resetBtn.style.marginLeft = "auto";
+    resetBtn.textContent = "Сбросить оформление";
+    resetBtn.onclick = () => {
+      this.store.resetAppearance();
+      this.statusMessage = { ok: true, text: "Оформление сброшено к значениям Spotify по умолчанию." };
+      this.render();
+    };
+    prevBtns.appendChild(resetBtn);
+    previewCard.appendChild(prevBtns);
+    body.appendChild(previewCard);
+
+    // 2. Typography Card
+    const fontCard = document.createElement("div");
+    fontCard.className = "sl-card";
+    const fTitle = document.createElement("strong");
+    fTitle.textContent = "Шрифт и типографика";
+    fontCard.appendChild(fTitle);
+
+    const fontGrid = document.createElement("div");
+    fontGrid.className = "sl-form-grid";
+
+    // Font preset selector
+    const fField = document.createElement("div");
+    fField.className = "sl-field";
+    const fLbl = document.createElement("label");
+    fLbl.className = "sl-label";
+    fLbl.textContent = "Гарнитура";
+    fField.appendChild(fLbl);
+
+    const fSel = document.createElement("select");
+    fSel.className = "sl-select";
+    for (const fp of FONT_PRESETS) {
+      const opt = document.createElement("option");
+      opt.value = fp.id;
+      opt.textContent = fp.label;
+      opt.selected = ap.fontPreset === fp.id;
+      fSel.appendChild(opt);
+    }
+    if (ap.customFontKey) {
+      const opt = document.createElement("option");
+      opt.value = "custom";
+      opt.textContent = `Пользовательский: ${ap.customFontName || "файл"}`;
+      opt.selected = ap.fontPreset === "custom";
+      fSel.appendChild(opt);
+    }
+    fSel.onchange = () => {
+      const nextId = fSel.value as FontPresetId;
+      const meta = getPresetById(nextId);
+      const validWeights = meta?.supportedWeights ?? [400, 500, 600, 700];
+      const nextWeight = validWeights.includes(ap.fontWeight) ? ap.fontWeight : validWeights[0];
+      this.store.updateAppearance({ fontPreset: nextId, fontWeight: nextWeight });
+    };
+    fField.appendChild(fSel);
+
+    const activeFontMeta = getPresetById(ap.fontPreset);
+    const fNote = document.createElement("div");
+    fNote.className = "sl-hint";
+    fNote.textContent =
+      ap.fontPreset === "custom"
+        ? `Загруженный пользовательский шрифт «${ap.customFontName || "файл"}» (хранится локально в IndexedDB).`
+        : activeFontMeta?.licenseNote || "";
+    fField.appendChild(fNote);
+    fontGrid.appendChild(fField);
+
+    // Font size slider
+    const szField = document.createElement("div");
+    szField.className = "sl-field";
+    const szLbl = document.createElement("label");
+    szLbl.className = "sl-label";
+    szLbl.textContent = `Размер текста: ${ap.fontSizePx} px`;
+    const szRange = document.createElement("input");
+    szRange.type = "range";
+    szRange.min = "12";
+    szRange.max = "18";
+    szRange.step = "1";
+    szRange.value = String(ap.fontSizePx);
+    szRange.onchange = () => this.store.updateAppearance({ fontSizePx: Number(szRange.value) });
+    szField.appendChild(szLbl);
+    szField.appendChild(szRange);
+    fontGrid.appendChild(szField);
+
+    // Font weight selector (limited to supported weights!)
+    const wtField = document.createElement("div");
+    wtField.className = "sl-field";
+    const wtLbl = document.createElement("label");
+    wtLbl.className = "sl-label";
+    wtLbl.textContent = "Насыщенность (жирность)";
+    const wtSel = document.createElement("select");
+    wtSel.className = "sl-select";
+    const supported = activeFontMeta?.supportedWeights ?? [300, 400, 500, 600, 700];
+    for (const w of supported) {
+      const opt = document.createElement("option");
+      opt.value = String(w);
+      opt.textContent =
+        w === 300 ? "300 (Тонкий)" : w === 400 ? "400 (Обычный)" : w === 500 ? "500 (Средний)" : w === 600 ? "600 (Полужирный)" : "700 (Жирный)";
+      opt.selected = ap.fontWeight === w;
+      wtSel.appendChild(opt);
+    }
+    wtSel.onchange = () => this.store.updateAppearance({ fontWeight: Number(wtSel.value) });
+    wtField.appendChild(wtLbl);
+    wtField.appendChild(wtSel);
+    fontGrid.appendChild(wtField);
+
+    fontCard.appendChild(fontGrid);
+
+    const fontActions = document.createElement("div");
+    fontActions.className = "sl-toolbar";
+    const importFontBtn = document.createElement("button");
+    importFontBtn.type = "button";
+    importFontBtn.className = "sl-btn sl-btn-sm";
+    importFontBtn.textContent = "Импортировать свой шрифт (.woff2 / .woff / .ttf)";
+    importFontBtn.onclick = async () => {
+      const res = await importCustomFontFile();
+      if (!res) {
+        this.statusMessage = { ok: false, text: "Шрифт не выбран или формат не поддерживается (.woff2, .woff, .ttf)." };
+        this.render();
+        return;
+      }
+      this.store.updateAppearance({
+        fontPreset: "custom",
+        customFontKey: res.key,
+        customFontName: res.name,
+      });
+      this.statusMessage = { ok: true, text: `Пользовательский шрифт «${res.name}» подключён.` };
+      this.render();
+    };
+    fontActions.appendChild(importFontBtn);
+    fontCard.appendChild(fontActions);
+    body.appendChild(fontCard);
+
+    // 3. Themes & Accent Color Card
+    const themeCard = document.createElement("div");
+    themeCard.className = "sl-card";
+    const tTitle = document.createElement("strong");
+    tTitle.textContent = "Тема и акцентный цвет";
+    themeCard.appendChild(tTitle);
+
+    const presetRow = document.createElement("div");
+    presetRow.className = "sl-toolbar";
+    for (const tp of THEME_PRESETS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = ap.themePreset === tp.id ? "sl-btn sl-btn-primary sl-btn-sm" : "sl-btn sl-btn-sm";
+      b.textContent = tp.label;
+      b.onclick = () => {
+        this.store.updateAppearance({ themePreset: tp.id, palette: { ...tp.palette } });
+      };
+      presetRow.appendChild(b);
+    }
+    themeCard.appendChild(presetRow);
+
+    // Quick accent swatches
+    const swatchRow = document.createElement("div");
+    swatchRow.className = "sl-toolbar";
+    const swLbl = document.createElement("span");
+    swLbl.className = "sl-label";
+    swLbl.textContent = "Быстрый акцент:";
+    swatchRow.appendChild(swLbl);
+    for (const hex of ACCENT_SWATCHES) {
+      const sw = document.createElement("button");
+      sw.type = "button";
+      sw.className = "sl-swatch";
+      sw.style.background = hex;
+      sw.setAttribute("aria-label", `Акцент ${hex}`);
+      sw.setAttribute("aria-pressed", String(p.accent.toLowerCase() === hex.toLowerCase()));
+      sw.onclick = () => {
+        this.store.updateAppearance({ themePreset: "custom", palette: { ...p, accent: hex } });
+      };
+      swatchRow.appendChild(sw);
+    }
+    themeCard.appendChild(swatchRow);
+
+    // 5 custom color pickers + HEX inputs
+    const colorGrid = document.createElement("div");
+    colorGrid.className = "sl-form-grid";
+    const colorDefs: Array<{ key: keyof typeof p; label: string }> = [
+      { key: "bg", label: "Фон" },
+      { key: "surface", label: "Фон панелей" },
+      { key: "text", label: "Основной текст" },
+      { key: "subtext", label: "Вторичный текст" },
+      { key: "accent", label: "Акцентный цвет" },
+    ];
+    for (const cd of colorDefs) {
+      const field = document.createElement("div");
+      field.className = "sl-field";
+      const lbl = document.createElement("label");
+      lbl.className = "sl-label";
+      lbl.textContent = cd.label;
+      const row = document.createElement("div");
+      row.className = "sl-toolbar";
+
+      const picker = document.createElement("input");
+      picker.type = "color";
+      picker.value = p[cd.key];
+      picker.style.width = "36px";
+      picker.style.height = "34px";
+      picker.style.border = "none";
+      picker.style.background = "transparent";
+      picker.onchange = () => {
+        this.store.updateAppearance({
+          themePreset: "custom",
+          palette: { ...p, [cd.key]: picker.value },
+        });
+      };
+
+      const hexInput = document.createElement("input");
+      hexInput.className = "sl-input sl-input-grow";
+      hexInput.value = p[cd.key];
+      hexInput.maxLength = 7;
+      hexInput.setAttribute("aria-label", `${cd.label} (HEX)`);
+      hexInput.onchange = () => {
+        const val = hexInput.value.trim();
+        if (isValidHexColor(val)) {
+          this.store.updateAppearance({
+            themePreset: "custom",
+            palette: { ...p, [cd.key]: val },
+          });
+        } else {
+          hexInput.value = p[cd.key];
+        }
+      };
+
+      row.appendChild(picker);
+      row.appendChild(hexInput);
+      field.appendChild(lbl);
+      field.appendChild(row);
+      colorGrid.appendChild(field);
+    }
+    themeCard.appendChild(colorGrid);
+    body.appendChild(themeCard);
+
+    // 4. Snow & Visual Effects Card
+    const fxCard = document.createElement("div");
+    fxCard.className = "sl-card";
+    const fxTitle = document.createElement("strong");
+    fxTitle.textContent = "Снег и визуальные эффекты";
+    fxCard.appendChild(fxTitle);
+
+    const addFxToggle = (label: string, checked: boolean, onChange: (v: boolean) => void) => {
+      const lbl = document.createElement("label");
+      lbl.className = "sl-switch-label";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = checked;
+      cb.onchange = () => onChange(cb.checked);
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(label));
+      fxCard.appendChild(lbl);
+    };
+
+    addFxToggle("Падающий снег (пропускает клики и прокрутку, пауза при скрытом окне)", ap.snow.enabled, (v) =>
+      this.store.updateAppearance({ snow: { ...ap.snow, enabled: v } })
+    );
+    addFxToggle("Плавные переходы интерфейса", ap.smoothTransitions, (v) =>
+      this.store.updateAppearance({ smoothTransitions: v })
+    );
+    addFxToggle("Размытие фона (backdrop blur)", ap.backdropBlur, (v) =>
+      this.store.updateAppearance({ backdropBlur: v })
+    );
+    addFxToggle("Отключить все эффекты (минимальная нагрузка, учитывает prefers-reduced-motion)", ap.disableAllEffects, (v) =>
+      this.store.updateAppearance({ disableAllEffects: v })
+    );
+
+    if (ap.snow.enabled && !ap.disableAllEffects) {
+      const snowGrid = document.createElement("div");
+      snowGrid.className = "sl-form-grid";
+
+      const addSlider = (label: string, min: number, max: number, step: number, val: number, onChange: (n: number) => void) => {
+        const f = document.createElement("div");
+        f.className = "sl-field";
+        const l = document.createElement("label");
+        l.className = "sl-label";
+        l.textContent = label;
+        const r = document.createElement("input");
+        r.type = "range";
+        r.min = String(min);
+        r.max = String(max);
+        r.step = String(step);
+        r.value = String(val);
+        r.onchange = () => onChange(Number(r.value));
+        f.appendChild(l);
+        f.appendChild(r);
+        snowGrid.appendChild(f);
+      };
+
+      addSlider(`Интенсивность: ${ap.snow.intensity}`, 10, 150, 5, ap.snow.intensity, (v) =>
+        this.store.updateAppearance({ snow: { ...ap.snow, intensity: v } })
+      );
+      addSlider(`Скорость: ${ap.snow.speed.toFixed(1)}x`, 0.3, 3.0, 0.1, ap.snow.speed, (v) =>
+        this.store.updateAppearance({ snow: { ...ap.snow, speed: v } })
+      );
+      addSlider(`Размер снежинок: ${ap.snow.size.toFixed(1)} px`, 1.5, 7.0, 0.5, ap.snow.size, (v) =>
+        this.store.updateAppearance({ snow: { ...ap.snow, size: v } })
+      );
+      addSlider(`Прозрачность: ${Math.round(ap.snow.opacity * 100)}%`, 0.1, 1.0, 0.05, ap.snow.opacity, (v) =>
+        this.store.updateAppearance({ snow: { ...ap.snow, opacity: v } })
+      );
+      fxCard.appendChild(snowGrid);
+    }
+
+    body.appendChild(fxCard);
   }
 
   private renderTrackRow(
@@ -977,8 +1307,7 @@ export class LibertyPanel {
 
     const sub = document.createElement("div");
     sub.className = "sl-track-sub";
-    sub.textContent =
-      rec.artist || (rec.yandexTrackId ? `Яндекс ID: ${rec.yandexTrackId}` : "Исполнитель не указан");
+    sub.textContent = rec.artist || "Исполнитель не указан";
     info.appendChild(sub);
 
     const meta = document.createElement("div");
@@ -988,7 +1317,7 @@ export class LibertyPanel {
     srcBadge.className = "sl-badge sl-badge-muted";
     srcBadge.textContent =
       rec.sourceType === "https_url"
-        ? "HTTPS"
+        ? rec.sources[0]?.label || "HTTPS"
         : rec.sourceType === "local_handle"
           ? `Файл: ${rec.fileName || "диск"}`
           : `Копия: ${rec.fileName || "база"}`;
@@ -1009,13 +1338,6 @@ export class LibertyPanel {
       spBadge.textContent = `Spotify: ${rec.spotifyTrackId.slice(0, 8)}…`;
       spBadge.title = rec.spotifyUri || rec.spotifyTrackId;
       meta.appendChild(spBadge);
-    }
-
-    if (rec.yandexTrackId) {
-      const ymBadge = document.createElement("span");
-      ymBadge.className = "sl-badge sl-badge-muted";
-      ymBadge.textContent = `YM: ${rec.yandexTrackId}`;
-      meta.appendChild(ymBadge);
     }
 
     info.appendChild(meta);
@@ -1064,10 +1386,8 @@ export class LibertyPanel {
       recheckBtn.type = "button";
       recheckBtn.className = "sl-btn sl-btn-sm";
       recheckBtn.disabled = this.busy;
-      recheckBtn.textContent = "Перепроверить Spotify ID";
-      recheckBtn.onclick = () => {
-        void this.recheckRecord(rec.id);
-      };
+      recheckBtn.textContent = "Проверить ID";
+      recheckBtn.onclick = () => void this.recheckRecord(rec.id);
       actions.appendChild(recheckBtn);
     } else if (!rec.spotifyTrackId) {
       const bindBtn = document.createElement("button");
@@ -1130,7 +1450,6 @@ export class LibertyPanel {
     row.appendChild(actions);
     wrapper.appendChild(row);
 
-    // Inline manual confirmation list for ambiguous or mismatched Spotify candidates
     if (
       context === "replacements" &&
       (rec.spotifyMatchStatus === "ambiguous" || rec.spotifyMatchStatus === "mismatch") &&
@@ -1253,12 +1572,12 @@ export class LibertyPanel {
     grid.appendChild(
       this.makeTextField("Версия записи", draft.version, "Оригинал, Remix, Live, Remaster…", (v) => (draft.version = v))
     );
-    grid.appendChild(this.makeTextField("ISRC", draft.isrc, "Необязательно", (v) => (draft.isrc = v)));
     grid.appendChild(this.makeTextField("Обложка (HTTPS URL)", draft.coverUrl, "https://…", (v) => (draft.coverUrl = v)));
     grid.appendChild(
-      this.makeTextField("Яндекс Track ID (отдельное поле)", draft.yandexTrackId, "Например: 48591491", (v) => {
-        draft.yandexTrackId = v;
-      })
+      this.makeTextField("Ссылка на текст (.lrc / .json, необязательно)", draft.lyricsUrl, "https://…/track.lrc", (v) => (draft.lyricsUrl = v))
+    );
+    grid.appendChild(
+      this.makeTextField("Смещение текста (мс)", draft.lyricsOffsetMs, "0", (v) => (draft.lyricsOffsetMs = v))
     );
 
     card.appendChild(grid);
@@ -1298,9 +1617,7 @@ export class LibertyPanel {
       urlInput.className = "sl-input sl-input-grow";
       urlInput.placeholder = "https://example.com/track.mp3";
       urlInput.value = draft.audioUrl;
-      urlInput.oninput = () => {
-        draft.audioUrl = urlInput.value;
-      };
+      urlInput.oninput = () => (draft.audioUrl = urlInput.value);
       srcRow.appendChild(urlInput);
     } else {
       const pickBtn = document.createElement("button");
@@ -1403,17 +1720,14 @@ export class LibertyPanel {
       if (isYandexTrackId(draft.spotifyInput.trim())) {
         this.statusMessage = {
           ok: false,
-          text: "Числовой ID похож на ID Яндекс Музыки. В поле Spotify нужно указывать 22-символьный Spotify Track ID, URI или ссылку open.spotify.com/track/…",
+          text: "Числовой ID не является Spotify Track ID. Укажите 22-символьный Spotify Track ID, URI или ссылку open.spotify.com/track/…",
         };
         this.render();
         return;
       }
       const parsed = parseSpotifyTrackInput(draft.spotifyInput);
       if (!parsed) {
-        this.statusMessage = {
-          ok: false,
-          text: "Некорректный Spotify URI, ID или ссылка на трек.",
-        };
+        this.statusMessage = { ok: false, text: "Некорректный Spotify URI, ID или ссылка на трек." };
         this.render();
         return;
       }
@@ -1442,10 +1756,24 @@ export class LibertyPanel {
       return;
     }
 
+    let lyrics: LyricsSourceConfig | null = null;
+    if (draft.lyricsUrl.trim()) {
+      const lCheck = validateHttpsAudioUrl(draft.lyricsUrl);
+      if (!lCheck.valid || !lCheck.normalized) {
+        this.statusMessage = { ok: false, text: "Ссылка на текст должна использовать HTTPS." };
+        this.render();
+        return;
+      }
+      lyrics = {
+        url: lCheck.normalized,
+        format: draft.lyricsFormat,
+        offsetMs: Number(draft.lyricsOffsetMs) || 0,
+      };
+    }
+
     const payload = {
       spotifyTrackId,
-      yandexTrackId: draft.yandexTrackId.trim() || null,
-      spotifyMatchStatus: spotifyTrackId ? ("unverified" as const) : ("unverified" as const),
+      spotifyMatchStatus: "unverified" as const,
       spotifyMatchManuallyConfirmed: Boolean(spotifyTrackId),
       title,
       artist: draft.artist.trim(),
@@ -1456,6 +1784,7 @@ export class LibertyPanel {
       durationMs: null,
       sourceType: draft.sourceType,
       audioUrl,
+      lyrics,
       mediaKey: draft.sourceType === "https_url" ? null : draft.mediaKey,
       fileName: draft.sourceType === "https_url" ? null : draft.fileName,
       mimeType: draft.sourceType === "https_url" ? null : draft.mimeType,
@@ -1479,13 +1808,11 @@ export class LibertyPanel {
     this.draft = null;
     this.render();
 
-    // If this record matches the currently playing Spotify track, activate replacement immediately
     if (spotifyTrackId && payload.replacementEnabled) {
       const snap = readSpicetifyTrackSnapshot();
       if (snap && !snap.isPaused && parseSpotifyTrackInput(snap.uri)?.id === spotifyTrackId) {
         void this.engine.onSpotifySongChange(snap);
       }
-      // Also verify the Spotify ID metadata asynchronously
       void this.recheckRecord(savedId);
     }
   }
@@ -1494,8 +1821,14 @@ export class LibertyPanel {
     const dbCard = document.createElement("div");
     dbCard.className = "sl-card";
     const dbTitle = document.createElement("strong");
-    dbTitle.textContent = "Резервная копия LibertyDB (версионированный JSON v2, автомиграция v1)";
+    dbTitle.textContent = "Резервная копия LibertyDB (версионированный JSON v3, только Spotify Track ID)";
     dbCard.appendChild(dbTitle);
+
+    const dbHint = document.createElement("div");
+    dbHint.className = "sl-hint";
+    dbHint.textContent =
+      "Экспорт содержит ваши пользовательские записи, личную библиотеку и настройки оформления без сторонних ID и без секретов. Старые файлы v1/v2 мигрируются автоматически.";
+    dbCard.appendChild(dbHint);
 
     const dbRow = document.createElement("div");
     dbRow.className = "sl-toolbar";
@@ -1536,102 +1869,17 @@ export class LibertyPanel {
     dbCard.appendChild(dbRow);
     body.appendChild(dbCard);
 
-    const ymCard = document.createElement("div");
-    ymCard.className = "sl-card";
-    const ymTitle = document.createElement("strong");
-    ymTitle.textContent = "Импорт каталога YM Liberty (list.json)";
-    ymCard.appendChild(ymTitle);
-
-    const ymHint = document.createElement("div");
-    ymHint.className = "sl-hint";
-    ymHint.textContent =
-      "Импортирует Яндекс ID и ссылки без скачивания аудио. После импорта нажмите «Перепроверить Spotify ID (вся база)» на вкладке «Замены» для сопоставления со Spotify.";
-    ymCard.appendChild(ymHint);
-
-    ymCard.appendChild(
-      this.makeTextField(
-        "Фильтр Яндекс ID (через запятую, оставьте пустым для всего каталога)",
-        this.ymFilterInput,
-        "48591491, 48592076, 48592086, 63607783, 63607788, 83215345, 97345805",
-        (v) => (this.ymFilterInput = v)
-      )
-    );
-
-    const ymRow = document.createElement("div");
-    ymRow.className = "sl-toolbar";
-
-    const fetchYmBtn = document.createElement("button");
-    fetchYmBtn.type = "button";
-    fetchYmBtn.className = "sl-btn sl-btn-primary";
-    fetchYmBtn.disabled = this.busy;
-    fetchYmBtn.textContent = this.busy ? "Загрузка…" : "Загрузить из URL YM Liberty";
-    fetchYmBtn.onclick = async () => {
-      this.busy = true;
-      this.statusMessage = null;
-      this.render();
-      try {
-        const url = this.store.getSettings().ymLibertyDbUrl;
-        const resp = await fetch(`${url}?t=${Date.now()}`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const raw = await resp.json();
-        const filterIds = this.ymFilterInput
-          .split(/[,\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const summary = this.store.importYmLiberty(raw, {
-          filterIds: filterIds.length > 0 ? filterIds : undefined,
-          metadataHints: KNOWN_YM_SAMPLES,
-        });
-        this.statusMessage = {
-          ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
-          text: `YM Liberty импорт: добавлено ${summary.added}, обновлено ${summary.updated}, пропущено ${summary.skipped}, ошибок ${summary.invalid}. Перейдите на вкладку «Замены» и нажмите «Перепроверить Spotify ID».`,
-        };
-      } catch (err: unknown) {
-        this.statusMessage = {
-          ok: false,
-          text: `Не удалось загрузить базу YM Liberty: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      } finally {
-        this.busy = false;
-        this.render();
-      }
-    };
-    ymRow.appendChild(fetchYmBtn);
-
-    const sampleIdsBtn = document.createElement("button");
-    sampleIdsBtn.type = "button";
-    sampleIdsBtn.className = "sl-btn";
-    sampleIdsBtn.textContent = "Подставить тестовые ID (вкл. ЧП)";
-    sampleIdsBtn.onclick = () => {
-      this.ymFilterInput = "48591491, 48592076, 48592086, 63607783, 63607788, 83215345, 97345805";
-      this.render();
-    };
-    ymRow.appendChild(sampleIdsBtn);
-
-    const ymFileBtn = document.createElement("button");
-    ymFileBtn.type = "button";
-    ymFileBtn.className = "sl-btn";
-    ymFileBtn.textContent = "Из локального list.json";
-    ymFileBtn.onclick = () =>
-      this.pickJsonFile((raw) => {
-        const filterIds = this.ymFilterInput
-          .split(/[,\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const summary = this.store.importYmLiberty(raw, {
-          filterIds: filterIds.length > 0 ? filterIds : undefined,
-          metadataHints: KNOWN_YM_SAMPLES,
-        });
-        this.statusMessage = {
-          ok: summary.errors.length === 0 || summary.added > 0 || summary.updated > 0,
-          text: `YM Liberty (файл): добавлено ${summary.added}, обновлено ${summary.updated}, пропущено ${summary.skipped}, ошибок ${summary.invalid}.`,
-        };
-        this.render();
-      });
-    ymRow.appendChild(ymFileBtn);
-
-    ymCard.appendChild(ymRow);
-    body.appendChild(ymCard);
+    const remoteCard = document.createElement("div");
+    remoteCard.className = "sl-card";
+    const remoteTitle = document.createElement("strong");
+    remoteTitle.textContent = "Централизованная база SpotifyLibertyDB";
+    remoteCard.appendChild(remoteTitle);
+    const remoteHint = document.createElement("div");
+    remoteHint.className = "sl-hint";
+    remoteHint.textContent =
+      "Основная база проверенных замен загружается автоматически из SpotifyLibertyDB по Spotify Track ID. Для конвертации сторонних каталогов используется отдельный скрипт scripts/convert-ym-db.mjs.";
+    remoteCard.appendChild(remoteHint);
+    body.appendChild(remoteCard);
   }
 
   private pickJsonFile(onLoaded: (raw: unknown) => void): void {
@@ -1657,6 +1905,9 @@ export class LibertyPanel {
 
   private renderSettingsTab(body: HTMLElement): void {
     const settings = this.store.getSettings();
+    const engState = this.engine.getState();
+
+    // Playback & Audio Quality card
     const card = document.createElement("div");
     card.className = "sl-card";
 
@@ -1681,35 +1932,84 @@ export class LibertyPanel {
     addToggle("Показывать индикатор активной замены в штатном плеере Spotify", settings.showActiveIndicator, (v) =>
       this.store.updateSettings({ showActiveIndicator: v })
     );
-    addToggle("Автоматически обновлять SpotifyLibertyDB при запуске (не чаще раза в 30 мин)", settings.autoRefreshRemoteDb, (v) =>
+    addToggle("Синхронизировать текст песни в штатном разделе Spotify", settings.enableSyncedLyrics, (v) =>
+      this.store.updateSettings({ enableSyncedLyrics: v })
+    );
+    addToggle("Автоматически обновлять SpotifyLibertyDB при запуске (раз в 30 мин)", settings.autoRefreshRemoteDb, (v) =>
       this.store.updateSettings({ autoRefreshRemoteDb: v })
     );
 
-    card.appendChild(
-      this.makeTextField("Основной URL базы SpotifyLibertyDB (list.json)", settings.remoteLibertyDbUrl, "https://raw.githubusercontent.com/…/SpotifyLibertyDB/main/list.json", (v) => {
-        if (validateHttpsAudioUrl(v).valid) {
-          this.store.updateSettings({ remoteLibertyDbUrl: v.trim() });
-        }
-      })
-    );
+    // Preferred audio quality selector
+    const qField = document.createElement("div");
+    qField.className = "sl-field";
+    const qLbl = document.createElement("label");
+    qLbl.className = "sl-label";
+    qLbl.textContent = "Предпочтительное качество аудио по умолчанию";
+    const qSel = document.createElement("select");
+    qSel.className = "sl-select";
+    for (const key of ["auto", "lossless", "high", "standard", "low"] as AudioQualityPreference[]) {
+      const opt = document.createElement("option");
+      opt.value = key;
+      opt.textContent = QUALITY_LABELS[key];
+      opt.selected = settings.preferredAudioQuality === key;
+      qSel.appendChild(opt);
+    }
+    qSel.onchange = () => {
+      const pref = qSel.value as AudioQualityPreference;
+      this.store.updateSettings({ preferredAudioQuality: pref });
+      if (this.engine.getState().mode !== "idle") {
+        void this.engine.switchQuality(pref);
+      }
+    };
+    qField.appendChild(qLbl);
+    qField.appendChild(qSel);
+
+    const qNote = document.createElement("div");
+    qNote.className = "sl-hint";
+    qNote.textContent = engState.activeQuality
+      ? `Текущий источник: ${engState.activeQuality.variant.label} (${engState.activeQuality.reason})`
+      : "Если у трека доступно несколько источников разного качества, выбирается соответствующий вариант; при одном файле отображаются его реальные параметры.";
+    qField.appendChild(qNote);
+    card.appendChild(qField);
+
+    // Lyrics offset slider
+    const offField = document.createElement("div");
+    offField.className = "sl-field";
+    const offLbl = document.createElement("label");
+    offLbl.className = "sl-label";
+    offLbl.textContent = `Смещение синхронизации текста: ${settings.lyricsOffsetMs > 0 ? "+" : ""}${settings.lyricsOffsetMs} мс`;
+    const offRange = document.createElement("input");
+    offRange.type = "range";
+    offRange.min = "-3000";
+    offRange.max = "3000";
+    offRange.step = "100";
+    offRange.value = String(settings.lyricsOffsetMs);
+    offRange.onchange = () => this.store.updateSettings({ lyricsOffsetMs: Number(offRange.value) });
+    offField.appendChild(offLbl);
+    offField.appendChild(offRange);
+    card.appendChild(offField);
 
     card.appendChild(
-      this.makeTextField("URL исходного каталога YM Liberty (list.json)", settings.ymLibertyDbUrl, "https://…", (v) => {
-        if (validateHttpsAudioUrl(v).valid) {
-          this.store.updateSettings({ ymLibertyDbUrl: v.trim() });
+      this.makeTextField(
+        "Основной URL базы SpotifyLibertyDB (list.json)",
+        settings.remoteLibertyDbUrl,
+        "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json",
+        (v) => {
+          if (validateHttpsAudioUrl(v).valid) {
+            this.store.updateSettings({ remoteLibertyDbUrl: v.trim() });
+          }
         }
-      })
+      )
     );
     body.appendChild(card);
 
     const infoCard = document.createElement("div");
     infoCard.className = "sl-card";
     infoCard.innerHTML = `
-      <strong>Интеграция со штатным плеером и приоритет базы</strong>
+      <strong>Интеграция со штатным плеером, текстом и базой</strong>
       <div class="sl-hint">
-        • Управление заменой (Play/Pause, пробел, прогресс и перемотка, громкость, Next/Prev, повтор, перемешивание и очередь) работает напрямую через штатную нижнюю панель Spotify.<br/>
-        • Пользовательские записи и отключения всегда имеют приоритет над удалённой базой SpotifyLibertyDB и сохраняются при её обновлении.<br/>
-        • При сетевой ошибке или повреждённом JSON сохраняется последний корректный локальный кеш SpotifyLibertyDB.
+        • Управление (Play/Pause, пробел, прогресс и перемотка, громкость, Next/Prev, повтор, очередь) и синхронизированный текст работают в штатном интерфейсе Spotify.<br/>
+        • Рабочая база использует только проверенные Spotify Track ID. Пользовательские записи имеют приоритет над удалённой базой SpotifyLibertyDB.
       </div>
     `;
     body.appendChild(infoCard);

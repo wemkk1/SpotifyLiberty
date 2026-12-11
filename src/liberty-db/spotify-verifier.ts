@@ -293,78 +293,27 @@ async function withRetries<T>(
 export async function verifyTrackRecordAgainstSpotify(
   record: LibertyTrackRecord,
   spotifyClient: SpotifyCatalogClient,
-  yandexClient?: YandexMetadataClient | null,
   signal?: AbortSignal
 ): Promise<VerificationResult> {
   const checkedAt = new Date().toISOString();
-  let sourceMeta = buildSourceMetaFromRecord(record);
-  let enrichedTitle: string | undefined;
-  let enrichedArtist: string | undefined;
-  let enrichedAlbum: string | null | undefined;
-  let enrichedDurationMs: number | null | undefined;
-  let enrichedIsrc: string | null | undefined;
+  const sourceMeta = buildSourceMetaFromRecord(record);
 
-  // Step 1: Enrich source metadata from Yandex Music if available and needed
-  if (
-    record.yandexTrackId &&
-    yandexClient &&
-    (!hasSufficientSourceMeta(sourceMeta) || !sourceMeta.durationMs || !sourceMeta.album)
-  ) {
-    try {
-      const ymMeta = await withRetries(
-        () => yandexClient.getTrackMeta(record.yandexTrackId!, signal),
-        signal,
-        1
-      );
-      if (ymMeta && ymMeta.title) {
-        sourceMeta = {
-          title: hasSufficientSourceMeta(sourceMeta) ? sourceMeta.title : ymMeta.title,
-          artists: sourceMeta.artists.length > 0 ? sourceMeta.artists : ymMeta.artists,
-          album: sourceMeta.album || ymMeta.album,
-          durationMs: sourceMeta.durationMs || ymMeta.durationMs,
-          isrc: sourceMeta.isrc || ymMeta.isrc,
-          version: sourceMeta.version || ymMeta.version,
-          explicit: sourceMeta.explicit ?? ymMeta.explicit,
-        };
-        if (/^Яндекс ID\s+\d+$/i.test(record.title) || !record.title.trim()) {
-          enrichedTitle = ymMeta.title;
-        }
-        if (!record.artist.trim() && ymMeta.artists.length > 0) {
-          enrichedArtist = ymMeta.artists.join(", ");
-        }
-        if (!record.album && ymMeta.album) enrichedAlbum = ymMeta.album;
-        if (!record.durationMs && ymMeta.durationMs) enrichedDurationMs = ymMeta.durationMs;
-        if (!record.isrc && ymMeta.isrc) enrichedIsrc = ymMeta.isrc;
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") throw err;
-      // Non-fatal: continue with whatever metadata we have
-    }
-  }
-
-  // Guard: detect Yandex ID accidentally placed in spotifyTrackId
+  // Guard: detect numeric / non-Spotify ID accidentally placed in spotifyTrackId
   if (
     record.spotifyTrackId &&
-    (isYandexTrackId(record.spotifyTrackId) ||
-      (record.yandexTrackId && record.spotifyTrackId === record.yandexTrackId) ||
-      !parseSpotifyTrackInput(record.spotifyTrackId))
+    (isYandexTrackId(record.spotifyTrackId) || !parseSpotifyTrackInput(record.spotifyTrackId))
   ) {
     return {
       spotifyTrackId: null,
       spotifyUri: null,
       spotifyMatchStatus: "mismatch",
       spotifyMatchReason:
-        "В поле Spotify Track ID обнаружен некорректный или Яндекс ID — поле очищено, требуется сопоставление.",
+        "В поле Spotify Track ID обнаружен некорректный или сторонний числовой ID — поле очищено, требуется сопоставление.",
       spotifyMatchCheckedAt: checkedAt,
       spotifyMatchManuallyConfirmed: false,
       spotifyMatchCandidates: [],
       sourceMeta,
       spotifyMeta: null,
-      enrichedTitle,
-      enrichedArtist,
-      enrichedAlbum,
-      enrichedDurationMs,
-      enrichedIsrc,
     };
   }
 
@@ -387,11 +336,6 @@ export async function verifyTrackRecordAgainstSpotify(
           spotifyMatchCandidates: [],
           sourceMeta,
           spotifyMeta: null,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc,
         };
       }
 
@@ -409,11 +353,6 @@ export async function verifyTrackRecordAgainstSpotify(
           spotifyMatchCandidates: [],
           sourceMeta,
           spotifyMeta: existingSpotify,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc,
         };
       }
 
@@ -431,11 +370,6 @@ export async function verifyTrackRecordAgainstSpotify(
           spotifyMatchCandidates: [evalRes],
           sourceMeta,
           spotifyMeta: existingSpotify,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc,
         };
       }
 
@@ -450,11 +384,6 @@ export async function verifyTrackRecordAgainstSpotify(
           spotifyMatchCandidates: [evalRes],
           sourceMeta,
           spotifyMeta: existingSpotify,
-          enrichedTitle,
-          enrichedArtist,
-          enrichedAlbum,
-          enrichedDurationMs,
-          enrichedIsrc,
         };
       }
 
@@ -470,11 +399,6 @@ export async function verifyTrackRecordAgainstSpotify(
         spotifyMatchCandidates: searchCandidates,
         sourceMeta,
         spotifyMeta: existingSpotify,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc,
       };
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") throw err;
@@ -488,11 +412,6 @@ export async function verifyTrackRecordAgainstSpotify(
         spotifyMatchCandidates: record.spotifyMatchCandidates,
         sourceMeta,
         spotifyMeta: record.spotifyMeta,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc,
       };
     }
   }
@@ -510,11 +429,6 @@ export async function verifyTrackRecordAgainstSpotify(
       spotifyMatchCandidates: [],
       sourceMeta,
       spotifyMeta: null,
-      enrichedTitle,
-      enrichedArtist,
-      enrichedAlbum,
-      enrichedDurationMs,
-      enrichedIsrc,
     };
   }
 
@@ -531,11 +445,6 @@ export async function verifyTrackRecordAgainstSpotify(
         spotifyMatchCandidates: [],
         sourceMeta,
         spotifyMeta: null,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc,
       };
     }
 
@@ -561,11 +470,6 @@ export async function verifyTrackRecordAgainstSpotify(
         spotifyMatchCandidates: ranked,
         sourceMeta,
         spotifyMeta: top.track,
-        enrichedTitle,
-        enrichedArtist,
-        enrichedAlbum,
-        enrichedDurationMs,
-        enrichedIsrc,
       };
     }
 
@@ -585,11 +489,6 @@ export async function verifyTrackRecordAgainstSpotify(
       spotifyMatchCandidates: ranked,
       sourceMeta,
       spotifyMeta: null,
-      enrichedTitle,
-      enrichedArtist,
-      enrichedAlbum,
-      enrichedDurationMs,
-      enrichedIsrc,
     };
   } catch (err: unknown) {
     if (err instanceof Error && err.name === "AbortError") throw err;
@@ -603,11 +502,6 @@ export async function verifyTrackRecordAgainstSpotify(
       spotifyMatchCandidates: [],
       sourceMeta,
       spotifyMeta: null,
-      enrichedTitle,
-      enrichedArtist,
-      enrichedAlbum,
-      enrichedDurationMs,
-      enrichedIsrc,
     };
   }
 }

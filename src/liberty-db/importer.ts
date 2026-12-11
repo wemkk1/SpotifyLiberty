@@ -5,15 +5,17 @@ import {
   validateCoverUrl,
   validateHttpsAudioUrl,
 } from "./parser";
+import { formatVariantLabel, inferFormatFromUrl, inferTier } from "./quality";
 import {
+  DEFAULT_APPEARANCE,
   DEFAULT_SETTINGS,
   LIBERTY_DB_SCHEMA_VERSION,
+  type AudioSourceVariant,
   type ImportSummary,
   type LibertyDbSnapshot,
   type LibertySettings,
   type LibertyTrackRecord,
   type SpotifyMatchStatus,
-  type YmLibertyRawDb,
 } from "./types";
 
 export interface ImportMergeResult {
@@ -32,7 +34,8 @@ const VALID_MATCH_STATUSES = new Set<SpotifyMatchStatus>([
 ]);
 
 /**
- * Exports LibertyDB as a clean, versioned JSON snapshot (v2) without secrets.
+ * Exports working LibertyDB as a clean, versioned JSON snapshot (v3) using Spotify Track IDs only
+ * (zero Yandex/YM IDs and zero secrets).
  */
 export function buildLibertyDbExport(
   tracks: readonly LibertyTrackRecord[],
@@ -42,7 +45,6 @@ export function buildLibertyDbExport(
     id: t.id,
     spotifyTrackId: t.spotifyTrackId,
     spotifyUri: t.spotifyTrackId ? `spotify:track:${t.spotifyTrackId}` : null,
-    yandexTrackId: t.yandexTrackId,
     spotifyMatchStatus: t.spotifyMatchStatus,
     spotifyMatchReason: t.spotifyMatchReason,
     spotifyMatchCheckedAt: t.spotifyMatchCheckedAt,
@@ -59,6 +61,9 @@ export function buildLibertyDbExport(
     spotifyMeta: t.spotifyMeta ?? null,
     sourceType: t.sourceType,
     audioUrl: t.sourceType === "https_url" ? t.audioUrl : null,
+    sources: Array.isArray(t.sources) ? t.sources : [],
+    preferredQuality: t.preferredQuality ?? null,
+    lyrics: t.lyrics ?? null,
     mediaKey: t.sourceType === "https_url" ? null : t.mediaKey,
     fileName: t.fileName,
     mimeType: t.mimeType,
@@ -84,15 +89,83 @@ export function buildLibertyDbExport(
         typeof settings.autoRefreshRemoteDb === "boolean"
           ? settings.autoRefreshRemoteDb
           : DEFAULT_SETTINGS.autoRefreshRemoteDb,
-      ymLibertyDbUrl: settings.ymLibertyDbUrl || DEFAULT_SETTINGS.ymLibertyDbUrl,
+      preferredAudioQuality: settings.preferredAudioQuality || DEFAULT_SETTINGS.preferredAudioQuality,
+      enableSyncedLyrics:
+        typeof settings.enableSyncedLyrics === "boolean"
+          ? settings.enableSyncedLyrics
+          : DEFAULT_SETTINGS.enableSyncedLyrics,
+      lyricsOffsetMs: Number.isFinite(settings.lyricsOffsetMs) ? settings.lyricsOffsetMs : 0,
+      appearance: {
+        ...DEFAULT_APPEARANCE,
+        ...(settings.appearance || {}),
+        palette: { ...DEFAULT_APPEARANCE.palette, ...(settings.appearance?.palette || {}) },
+        snow: { ...DEFAULT_APPEARANCE.snow, ...(settings.appearance?.snow || {}) },
+      },
     },
     tracks: sanitizedTracks,
   };
 }
 
+function normalizeSources(rawSources: unknown, primaryUrl: string | null): AudioSourceVariant[] {
+  const out: AudioSourceVariant[] = [];
+  if (Array.isArray(rawSources)) {
+    for (let i = 0; i < rawSources.length; i++) {
+      const s = rawSources[i];
+      if (!s || typeof s !== "object") continue;
+      const rec = s as Record<string, unknown>;
+      const check = validateHttpsAudioUrl(typeof rec.url === "string" ? rec.url : null);
+      if (!check.valid || !check.normalized) continue;
+      const format =
+        typeof rec.format === "string" && rec.format.trim()
+          ? rec.format.trim().toUpperCase()
+          : inferFormatFromUrl(check.normalized);
+      const bitrateKbps =
+        typeof rec.bitrateKbps === "number" && Number.isFinite(rec.bitrateKbps) ? rec.bitrateKbps : null;
+      const sampleRateHz =
+        typeof rec.sampleRateHz === "number" && Number.isFinite(rec.sampleRateHz) ? rec.sampleRateHz : null;
+      const qualityTier =
+        rec.qualityTier === "lossless" ||
+        rec.qualityTier === "high" ||
+        rec.qualityTier === "standard" ||
+        rec.qualityTier === "low"
+          ? rec.qualityTier
+          : inferTier(format, bitrateKbps);
+      const confirmed = Boolean(rec.confirmed);
+      out.push({
+        id: typeof rec.id === "string" && rec.id ? rec.id : `src_${i}`,
+        url: check.normalized,
+        format,
+        bitrateKbps,
+        sampleRateHz,
+        qualityTier,
+        confirmed,
+        label:
+          typeof rec.label === "string" && rec.label.trim()
+            ? rec.label.trim()
+            : formatVariantLabel({ format, bitrateKbps, sampleRateHz, confirmed }),
+      });
+    }
+  }
+  if (out.length === 0 && primaryUrl) {
+    const format = inferFormatFromUrl(primaryUrl);
+    const tier = inferTier(format, null);
+    out.push({
+      id: "primary",
+      url: primaryUrl,
+      format,
+      bitrateKbps: null,
+      sampleRateHz: null,
+      qualityTier: tier,
+      confirmed: false,
+      label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false }),
+    });
+  }
+  return out;
+}
+
 /**
- * Migrates a single raw v1 or v2 track object into a normalized v2 LibertyTrackRecord
- * without losing any data. Rejects Yandex IDs mistakenly placed in spotifyTrackId/spotifyId.
+ * Migrates any raw v1, v2, or v3 track record into a clean v3 LibertyTrackRecord (Spotify Track ID only).
+ * Preserves audio URLs, sources, metadata, and user settings while removing legacy yandexTrackId fields.
  */
 export function migrateRawTrackRecord(
   item: unknown,
@@ -117,11 +190,7 @@ export function migrateRawTrackRecord(
     normalizedUrl = urlCheck.normalized;
   }
 
-  let yandexTrackId: string | null =
-    typeof r.yandexTrackId === "string" && r.yandexTrackId.trim() ? r.yandexTrackId.trim() : null;
-
-  // Support both v2 `spotifyTrackId` and legacy v1 `spotifyId` / `spotifyUri`
-  const hadLegacyField = r.spotifyTrackId === undefined && r.spotifyId !== undefined;
+  const hadLegacyFields = r.spotifyId !== undefined || r.yandexTrackId !== undefined;
   const rawSpotify =
     typeof r.spotifyTrackId === "string" && r.spotifyTrackId.trim()
       ? r.spotifyTrackId.trim()
@@ -136,19 +205,15 @@ export function migrateRawTrackRecord(
   let matchStatus: SpotifyMatchStatus = "unverified";
   let matchReason: string | null =
     typeof r.spotifyMatchReason === "string" ? r.spotifyMatchReason : null;
-  let migrated = hadLegacyField;
+  let migrated = hadLegacyFields;
 
   if (rawSpotify) {
-    // Guard against Yandex ID accidentally stored in Spotify ID field
-    if (isYandexTrackId(rawSpotify) || (yandexTrackId && rawSpotify === yandexTrackId)) {
-      if (!yandexTrackId && isYandexTrackId(rawSpotify)) {
-        yandexTrackId = rawSpotify;
-      }
+    if (isYandexTrackId(rawSpotify)) {
       spotifyTrackId = null;
       spotifyUri = null;
       matchStatus = "mismatch";
       matchReason =
-        "При миграции обнаружен Яндекс ID в поле Spotify ID — перенесён в yandexTrackId, требуется сопоставление со Spotify.";
+        "При миграции обнаружен числовой сторонний ID в поле Spotify — поле очищено, требуется сопоставление со Spotify Track ID.";
       migrated = true;
     } else {
       const parsed = parseSpotifyTrackInput(rawSpotify);
@@ -157,16 +222,22 @@ export function migrateRawTrackRecord(
       }
       spotifyTrackId = parsed.id;
       spotifyUri = parsed.uri;
-      if (typeof r.spotifyMatchStatus === "string" && VALID_MATCH_STATUSES.has(r.spotifyMatchStatus as SpotifyMatchStatus)) {
+      if (
+        typeof r.spotifyMatchStatus === "string" &&
+        VALID_MATCH_STATUSES.has(r.spotifyMatchStatus as SpotifyMatchStatus)
+      ) {
         matchStatus = r.spotifyMatchStatus as SpotifyMatchStatus;
       } else {
         matchStatus = "unverified";
-        matchReason = matchReason || "Мигрировано из v1 — требуется проверка Spotify ID.";
+        matchReason = matchReason || "Мигрировано из старой схемы — рекомендуется проверка Spotify ID.";
         migrated = true;
       }
     }
   } else {
-    if (typeof r.spotifyMatchStatus === "string" && VALID_MATCH_STATUSES.has(r.spotifyMatchStatus as SpotifyMatchStatus)) {
+    if (
+      typeof r.spotifyMatchStatus === "string" &&
+      VALID_MATCH_STATUSES.has(r.spotifyMatchStatus as SpotifyMatchStatus)
+    ) {
       matchStatus = r.spotifyMatchStatus as SpotifyMatchStatus;
     } else {
       matchStatus = "unverified";
@@ -176,11 +247,7 @@ export function migrateRawTrackRecord(
 
   const coverCheck = validateCoverUrl(typeof r.coverUrl === "string" ? r.coverUrl : null);
   const title =
-    typeof r.title === "string" && r.title.trim()
-      ? r.title.trim()
-      : yandexTrackId
-        ? `Яндекс ID ${yandexTrackId}`
-        : "Без названия";
+    typeof r.title === "string" && r.title.trim() ? r.title.trim() : "Без названия";
   const artist = typeof r.artist === "string" ? r.artist.trim() : "";
   const version = typeof r.version === "string" ? r.version.trim() : "";
 
@@ -188,7 +255,6 @@ export function migrateRawTrackRecord(
     id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : generateRecordId(),
     spotifyTrackId,
     spotifyUri,
-    yandexTrackId,
     spotifyMatchStatus: matchStatus,
     spotifyMatchReason: matchReason,
     spotifyMatchCheckedAt: typeof r.spotifyMatchCheckedAt === "string" ? r.spotifyMatchCheckedAt : null,
@@ -211,6 +277,19 @@ export function migrateRawTrackRecord(
         : null,
     sourceType,
     audioUrl: normalizedUrl,
+    sources: sourceType === "https_url" ? normalizeSources(r.sources, normalizedUrl) : [],
+    preferredQuality:
+      r.preferredQuality === "auto" ||
+      r.preferredQuality === "lossless" ||
+      r.preferredQuality === "high" ||
+      r.preferredQuality === "standard" ||
+      r.preferredQuality === "low"
+        ? r.preferredQuality
+        : null,
+    lyrics:
+      r.lyrics && typeof r.lyrics === "object" && !Array.isArray(r.lyrics)
+        ? (r.lyrics as LibertyTrackRecord["lyrics"])
+        : null,
     mediaKey: typeof r.mediaKey === "string" ? r.mediaKey : null,
     fileName: typeof r.fileName === "string" ? r.fileName : null,
     mimeType: typeof r.mimeType === "string" ? r.mimeType : null,
@@ -220,7 +299,10 @@ export function migrateRawTrackRecord(
         ? Boolean(r.replacementEnabled && spotifyTrackId)
         : Boolean(spotifyTrackId),
     origin:
-      r.origin === "ym-liberty-db" || r.origin === "manual" || r.origin === "liberty-db-import"
+      r.origin === "ym-liberty-db" ||
+      r.origin === "manual" ||
+      r.origin === "liberty-db-import" ||
+      r.origin === "spotify-liberty-db"
         ? r.origin
         : "liberty-db-import",
     originUrl: typeof r.originUrl === "string" ? r.originUrl : normalizedUrl,
@@ -236,7 +318,6 @@ function findExistingIndex(
   candidate: {
     id?: string | null;
     spotifyTrackId?: string | null;
-    yandexTrackId?: string | null;
     audioUrl?: string | null;
     mediaKey?: string | null;
   }
@@ -248,10 +329,6 @@ function findExistingIndex(
   if (candidate.spotifyTrackId) {
     const bySpotify = list.findIndex((t) => t.spotifyTrackId === candidate.spotifyTrackId);
     if (bySpotify >= 0) return bySpotify;
-  }
-  if (candidate.yandexTrackId) {
-    const byYm = list.findIndex((t) => t.yandexTrackId === candidate.yandexTrackId);
-    if (byYm >= 0) return byYm;
   }
   if (candidate.audioUrl) {
     const byUrl = list.findIndex(
@@ -267,8 +344,8 @@ function findExistingIndex(
 }
 
 /**
- * Validates, migrates (v1 -> v2), and merges a LibertyDB JSON snapshot into existing state.
- * Idempotent: re-importing the same file updates/skips existing records instead of duplicating them.
+ * Validates, migrates (v1/v2 -> v3), and merges a LibertyDB JSON snapshot into existing state.
+ * Idempotent: re-importing never duplicates existing records.
  */
 export function importLibertyDbJson(
   rawJson: unknown,
@@ -290,9 +367,9 @@ export function importLibertyDbJson(
   }
 
   const obj = rawJson as Record<string, unknown>;
-  if (obj.schemaVersion !== 1 && obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) {
+  if (obj.schemaVersion !== 1 && obj.schemaVersion !== 2 && obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) {
     summary.errors.push(
-      `Неподдерживаемая версия схемы: ${String(obj.schemaVersion ?? "отсутствует")} (поддерживаются 1 и ${LIBERTY_DB_SCHEMA_VERSION}).`
+      `Неподдерживаемая версия схемы: ${String(obj.schemaVersion ?? "отсутствует")} (поддерживаются 1, 2 и ${LIBERTY_DB_SCHEMA_VERSION}).`
     );
     return { tracks: [...existingTracks], settings: { ...existingSettings }, summary };
   }
@@ -312,13 +389,12 @@ export function importLibertyDbJson(
       summary.errors.push(`Запись #${idx + 1}: ${res.error ?? "ошибка валидации"}`);
       continue;
     }
-    if (res.migrated) summary.migrated++;
+    if (res.migrated || obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) summary.migrated++;
 
     const incoming = res.record;
     const existingIdx = findExistingIndex(merged, {
       id: incoming.id,
       spotifyTrackId: incoming.spotifyTrackId,
-      yandexTrackId: incoming.yandexTrackId,
       audioUrl: incoming.audioUrl,
       mediaKey: incoming.mediaKey,
     });
@@ -329,7 +405,6 @@ export function importLibertyDbJson(
         ...prev,
         spotifyTrackId: incoming.spotifyTrackId ?? prev.spotifyTrackId,
         spotifyUri: incoming.spotifyUri ?? prev.spotifyUri,
-        yandexTrackId: incoming.yandexTrackId ?? prev.yandexTrackId,
         spotifyMatchStatus:
           incoming.spotifyTrackId && incoming.spotifyMatchStatus === "verified"
             ? "verified"
@@ -358,6 +433,9 @@ export function importLibertyDbJson(
             ? prev.sourceType
             : incoming.sourceType,
         audioUrl: incoming.audioUrl ?? prev.audioUrl,
+        sources: incoming.sources.length > 0 ? incoming.sources : prev.sources,
+        preferredQuality: incoming.preferredQuality ?? prev.preferredQuality,
+        lyrics: incoming.lyrics ?? prev.lyrics,
         inLibrary: incoming.inLibrary || prev.inLibrary,
         replacementEnabled: incoming.replacementEnabled,
         originUrl: incoming.originUrl ?? prev.originUrl,
@@ -366,7 +444,6 @@ export function importLibertyDbJson(
 
       const changed =
         prev.spotifyTrackId !== next.spotifyTrackId ||
-        prev.yandexTrackId !== next.yandexTrackId ||
         prev.spotifyMatchStatus !== next.spotifyMatchStatus ||
         prev.title !== next.title ||
         prev.artist !== next.artist ||
@@ -393,6 +470,7 @@ export function importLibertyDbJson(
   if (obj.settings && typeof obj.settings === "object" && !Array.isArray(obj.settings)) {
     const s = obj.settings as Record<string, unknown>;
     nextSettings = {
+      ...nextSettings,
       globalReplacementsEnabled:
         typeof s.globalReplacementsEnabled === "boolean"
           ? s.globalReplacementsEnabled
@@ -413,142 +491,39 @@ export function importLibertyDbJson(
         typeof s.autoRefreshRemoteDb === "boolean"
           ? s.autoRefreshRemoteDb
           : nextSettings.autoRefreshRemoteDb,
-      ymLibertyDbUrl:
-        typeof s.ymLibertyDbUrl === "string" && validateHttpsAudioUrl(s.ymLibertyDbUrl).valid
-          ? s.ymLibertyDbUrl.trim()
-          : nextSettings.ymLibertyDbUrl,
+      preferredAudioQuality:
+        s.preferredAudioQuality === "auto" ||
+        s.preferredAudioQuality === "lossless" ||
+        s.preferredAudioQuality === "high" ||
+        s.preferredAudioQuality === "standard" ||
+        s.preferredAudioQuality === "low"
+          ? s.preferredAudioQuality
+          : nextSettings.preferredAudioQuality,
+      enableSyncedLyrics:
+        typeof s.enableSyncedLyrics === "boolean"
+          ? s.enableSyncedLyrics
+          : nextSettings.enableSyncedLyrics,
+      lyricsOffsetMs:
+        typeof s.lyricsOffsetMs === "number" && Number.isFinite(s.lyricsOffsetMs)
+          ? s.lyricsOffsetMs
+          : nextSettings.lyricsOffsetMs,
+      appearance:
+        s.appearance && typeof s.appearance === "object" && !Array.isArray(s.appearance)
+          ? {
+              ...DEFAULT_APPEARANCE,
+              ...(s.appearance as Partial<LibertySettings["appearance"]>),
+              palette: {
+                ...DEFAULT_APPEARANCE.palette,
+                ...((s.appearance as { palette?: Partial<LibertySettings["appearance"]["palette"]> }).palette || {}),
+              },
+              snow: {
+                ...DEFAULT_APPEARANCE.snow,
+                ...((s.appearance as { snow?: Partial<LibertySettings["appearance"]["snow"]> }).snow || {}),
+              },
+            }
+          : nextSettings.appearance,
     };
   }
 
   return { tracks: merged, settings: nextSettings, summary };
-}
-
-export interface YmImportOptions {
-  filterIds?: string[];
-  metadataHints?: Record<string, { title: string; artist: string; album?: string; durationMs?: number; version?: string }>;
-  addToLibrary?: boolean;
-}
-
-/**
- * Imports YM Liberty `list.json` (`{ "tracks": { "YANDEX_TRACK_ID": "AUDIO_URL" } }`).
- * Preserves yandexTrackId, origin = "ym-liberty-db", and originUrl.
- * Never writes Yandex ID to spotifyTrackId; marks status as "unverified" until Spotify matching runs.
- */
-export function importYmLibertyDb(
-  rawJson: unknown,
-  existingTracks: readonly LibertyTrackRecord[],
-  options: YmImportOptions = {}
-): { tracks: LibertyTrackRecord[]; summary: ImportSummary } {
-  const summary: ImportSummary = {
-    added: 0,
-    updated: 0,
-    skipped: 0,
-    invalid: 0,
-    migrated: 0,
-    errors: [],
-  };
-
-  if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
-    summary.errors.push("Ожидался JSON-объект базы YM Liberty с полем tracks.");
-    return { tracks: [...existingTracks], summary };
-  }
-
-  const rawTracks = (rawJson as Partial<YmLibertyRawDb>).tracks;
-  if (!rawTracks || typeof rawTracks !== "object" || Array.isArray(rawTracks)) {
-    summary.errors.push("В файле YM Liberty отсутствует объект tracks.");
-    return { tracks: [...existingTracks], summary };
-  }
-
-  const filterSet = options.filterIds ? new Set(options.filterIds.map((id) => String(id).trim())) : null;
-  const hints = options.metadataHints ?? {};
-  const merged = [...existingTracks];
-  const now = new Date().toISOString();
-
-  for (const [rawId, rawUrl] of Object.entries(rawTracks)) {
-    const ymId = String(rawId).trim();
-    if (!ymId) {
-      summary.invalid++;
-      continue;
-    }
-    if (filterSet && !filterSet.has(ymId)) {
-      continue;
-    }
-
-    const urlCheck = validateHttpsAudioUrl(typeof rawUrl === "string" ? rawUrl : null);
-    if (!urlCheck.valid || !urlCheck.normalized) {
-      summary.invalid++;
-      summary.errors.push(`Яндекс ID ${ymId}: ${urlCheck.error ?? "некорректный URL"}`);
-      continue;
-    }
-
-    const hint = hints[ymId];
-    const existingIdx = merged.findIndex((t) => t.yandexTrackId === ymId);
-
-    if (existingIdx >= 0) {
-      const prev = merged[existingIdx];
-      let changed = false;
-      const next = { ...prev };
-
-      if (prev.sourceType === "https_url" && prev.audioUrl !== urlCheck.normalized) {
-        next.audioUrl = urlCheck.normalized;
-        changed = true;
-      }
-      if (prev.originUrl !== urlCheck.normalized) {
-        next.originUrl = urlCheck.normalized;
-        changed = true;
-      }
-      if (hint && prev.title === `Яндекс ID ${ymId}` && hint.title) {
-        next.title = hint.title;
-        next.artist = hint.artist || prev.artist;
-        if (hint.album) next.album = hint.album;
-        if (hint.durationMs) next.durationMs = hint.durationMs;
-        if (hint.version) next.version = hint.version;
-        changed = true;
-      }
-
-      if (changed) {
-        next.updatedAt = now;
-        merged[existingIdx] = next;
-        summary.updated++;
-      } else {
-        summary.skipped++;
-      }
-    } else {
-      const record: LibertyTrackRecord = {
-        id: `ym_${ymId}`,
-        spotifyTrackId: null,
-        spotifyUri: null,
-        yandexTrackId: ymId,
-        spotifyMatchStatus: "unverified",
-        spotifyMatchReason: "Импортировано из YM Liberty — требуется сопоставление со Spotify Track ID.",
-        spotifyMatchCheckedAt: null,
-        spotifyMatchManuallyConfirmed: false,
-        spotifyMatchCandidates: [],
-        title: hint?.title || `Яндекс ID ${ymId}`,
-        artist: hint?.artist || "",
-        album: hint?.album ?? null,
-        version: hint?.version || "YM Liberty",
-        isrc: null,
-        coverUrl: null,
-        durationMs: hint?.durationMs ?? null,
-        sourceMeta: null,
-        spotifyMeta: null,
-        sourceType: "https_url",
-        audioUrl: urlCheck.normalized,
-        mediaKey: null,
-        fileName: null,
-        mimeType: null,
-        inLibrary: Boolean(options.addToLibrary),
-        replacementEnabled: false,
-        origin: "ym-liberty-db",
-        originUrl: urlCheck.normalized,
-        createdAt: now,
-        updatedAt: now,
-      };
-      merged.push(record);
-      summary.added++;
-    }
-  }
-
-  return { tracks: merged, summary };
 }

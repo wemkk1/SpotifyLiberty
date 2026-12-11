@@ -3,6 +3,9 @@ import { parseSpotifyTrackInput } from "../liberty-db/parser";
 import { LibertyDbStore } from "../liberty-db/store";
 import { HtmlAudioAdapter, PlaybackEngine } from "./playback-engine";
 import { attachSpicetifyListeners, SpicetifyBridge } from "./sp-bridge";
+import { AppearanceManager } from "./ui/appearance-manager";
+import { EffectsManager } from "./ui/effects-manager";
+import { NativeLyricsBridge } from "./ui/native-lyrics-bridge";
 import { NativePlaybarBridge } from "./ui/native-playbar-bridge";
 import { LibertyPanel } from "./ui/panel";
 import { injectLibertyStyles } from "./ui/styles";
@@ -42,18 +45,29 @@ async function bootstrap(): Promise<void> {
   const store = new LibertyDbStore();
   const audio = new HtmlAudioAdapter();
   const bridge = new SpicetifyBridge();
-  const engine = new PlaybackEngine(store, audio, bridge, (record) =>
-    resolveRecordToAudioUrl(record, false)
+  const engine = new PlaybackEngine(store, audio, bridge, (record, pref) =>
+    resolveRecordToAudioUrl(record, false, pref ?? store.getSettings().preferredAudioQuality)
   );
 
-  const panel = new LibertyPanel(store, engine);
-  // Direct integration with Spotify Desktop's native Playbar (no floating Liberty dock bar!)
-  const nativePlaybar = new NativePlaybarBridge(engine);
+  const appearance = new AppearanceManager();
+  const effects = new EffectsManager();
 
-  // Topbar button to open SpotifyLiberty settings/library
+  const applyVisuals = () => {
+    const ap = store.getSettings().appearance;
+    void appearance.apply(ap);
+    effects.apply(ap);
+  };
+  applyVisuals();
+  const unsubVisuals = store.subscribe(applyVisuals);
+
+  const panel = new LibertyPanel(store, engine);
+  const nativePlaybar = new NativePlaybarBridge(engine);
+  const nativeLyrics = new NativeLyricsBridge(engine, store);
+
+  // Topbar button to open SpotifyLiberty
   try {
     new Spicetify.Topbar.Button(
-      "SpotifyLiberty — Замены и личная библиотека",
+      "SpotifyLiberty — Замены, оформление и библиотека",
       LIBERTY_ICON_SVG,
       () => panel.open()
     );
@@ -61,7 +75,7 @@ async function bootstrap(): Promise<void> {
     console.warn("[SpotifyLiberty] Topbar.Button registration failed:", err);
   }
 
-  // Native Playbar status widget next to track info (glows green when original replacement is playing)
+  // Native Playbar status widget next to track info
   try {
     if (Spicetify.Playbar?.Widget) {
       const widget = new Spicetify.Playbar.Widget(
@@ -75,11 +89,12 @@ async function bootstrap(): Promise<void> {
       engine.subscribe((st) => {
         const show = store.getSettings().showActiveIndicator;
         widget.active = show && st.mode !== "idle";
+        const qLabel = st.activeQuality ? ` • ${st.activeQuality.variant.label}` : "";
         widget.label =
           st.mode === "replacement" && st.activeRecord
-            ? `SpotifyLiberty: играет оригинал (${st.activeRecord.title})`
+            ? `SpotifyLiberty: играет оригинал (${st.activeRecord.title}${qLabel})`
             : st.mode === "library" && st.activeRecord
-              ? `SpotifyLiberty: личная библиотека (${st.activeRecord.title})`
+              ? `SpotifyLiberty: личная библиотека (${st.activeRecord.title}${qLabel})`
               : "SpotifyLiberty";
       });
     }
@@ -105,27 +120,32 @@ async function bootstrap(): Promise<void> {
 
   const detach = attachSpicetifyListeners(engine);
 
-  // Startup refresh of centralized SpotifyLibertyDB (with 30-min cooldown, preserving last valid cache on error)
   if (store.getSettings().autoRefreshRemoteDb) {
     void store.refreshRemoteDb(false);
   }
 
   win.__SpotifyLiberty = {
-    version: "3.0.0",
+    version: "4.0.0",
     store,
     engine,
-    openPanel: () => panel.open(),
+    lyricsBridge: nativeLyrics,
+    effects,
+    openPanel: (tab?: string) => panel.open(tab as never),
     recheckRecord: (id: string) => panel.recheckRecord(id),
     recheckAll: () => panel.recheckAllRecords(),
     refreshRemoteDb: (force = true) => store.refreshRemoteDb(force),
     destroy: () => {
+      unsubVisuals();
       detach();
+      nativeLyrics.destroy();
       nativePlaybar.destroy();
+      effects.destroy();
+      appearance.destroy();
       panel.close();
     },
   };
 
-  console.info("[SpotifyLiberty] Initialized v3.0.0 (native playbar + SpotifyLibertyDB).");
+  console.info("[SpotifyLiberty] Initialized v4.0.0 (native player, synced lyrics, appearance, quality).");
 }
 
 void bootstrap();

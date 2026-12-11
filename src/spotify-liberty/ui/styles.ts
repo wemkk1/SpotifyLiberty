@@ -10,18 +10,30 @@ export function injectLibertyStyles(): void {
       inset: 0;
       z-index: 9999;
       background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(6px);
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 20px;
-      font-family: var(--font-family, "Spotify Mix UI", system-ui, -apple-system, sans-serif);
-      color: var(--spice-text, #ffffff);
+      font-family: var(--sl-font-family, var(--font-family, "Spotify Mix UI", system-ui, -apple-system, sans-serif));
+      color: var(--sl-text, var(--spice-text, #ffffff));
+    }
+
+    body.sl-no-blur .sl-overlay {
+      backdrop-filter: none !important;
+    }
+
+    body.sl-no-transitions *,
+    body.sl-no-transitions *::before,
+    body.sl-no-transitions *::after {
+      transition-duration: 0.001ms !important;
+      animation-duration: 0.001ms !important;
     }
 
     .sl-modal {
-      width: min(920px, 100%);
-      max-height: min(86vh, 780px);
-      background: var(--spice-main, #121212);
+      width: min(960px, 100%);
+      max-height: min(88vh, 800px);
+      background: var(--sl-bg, var(--spice-main, #121212));
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 12px;
       display: flex;
@@ -36,7 +48,7 @@ export function injectLibertyStyles(): void {
       justify-content: space-between;
       gap: 12px;
       padding: 14px 18px;
-      background: var(--spice-card, #181818);
+      background: var(--sl-surface, var(--spice-card, #181818));
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
@@ -50,7 +62,7 @@ export function injectLibertyStyles(): void {
     .sl-logo {
       width: 24px;
       height: 24px;
-      color: var(--spice-button, #1db954);
+      color: var(--sl-accent, var(--spice-button, #1db954));
       flex-shrink: 0;
     }
 
@@ -68,14 +80,14 @@ export function injectLibertyStyles(): void {
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
-      background: rgba(29, 185, 84, 0.16);
-      color: var(--spice-button-active, #1ed760);
+      background: color-mix(in srgb, var(--sl-accent, #1db954) 18%, transparent);
+      color: var(--sl-accent, var(--spice-button-active, #1ed760));
       white-space: nowrap;
     }
 
     .sl-badge-muted {
       background: rgba(255, 255, 255, 0.09);
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
     }
 
     .sl-badge-warn {
@@ -85,9 +97,10 @@ export function injectLibertyStyles(): void {
 
     .sl-tabs {
       display: flex;
-      gap: 6px;
+      flex-wrap: wrap;
+      gap: 4px;
       padding: 10px 18px 0;
-      background: var(--spice-card, #181818);
+      background: var(--sl-surface, var(--spice-card, #181818));
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
@@ -95,22 +108,23 @@ export function injectLibertyStyles(): void {
       background: transparent;
       border: none;
       border-bottom: 2px solid transparent;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       padding: 8px 12px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       border-radius: 6px 6px 0 0;
+      transition: color 0.15s ease, background 0.15s ease;
     }
 
     .sl-tab:hover {
-      color: var(--spice-text, #ffffff);
-      background: rgba(255, 255, 255, 0.05);
+      color: var(--sl-text, var(--spice-text, #ffffff));
+      background: rgba(255, 255, 255, 0.06);
     }
 
     .sl-tab[aria-selected="true"] {
-      color: var(--spice-text, #ffffff);
-      border-bottom-color: var(--spice-button, #1db954);
+      color: var(--sl-text, var(--spice-text, #ffffff));
+      border-bottom-color: var(--sl-accent, var(--spice-button, #1db954));
     }
 
     .sl-body {
@@ -131,13 +145,14 @@ export function injectLibertyStyles(): void {
 
     .sl-input, .sl-select, .sl-textarea {
       background: rgba(255, 255, 255, 0.07);
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 6px;
-      color: var(--spice-text, #ffffff);
+      color: var(--sl-text, var(--spice-text, #ffffff));
       padding: 7px 10px;
       font-size: 13px;
       min-height: 34px;
       box-sizing: border-box;
+      font-family: inherit;
     }
 
     .sl-input-grow {
@@ -146,8 +161,8 @@ export function injectLibertyStyles(): void {
     }
 
     .sl-select option {
-      background: #181818;
-      color: #ffffff;
+      background: var(--sl-surface, #181818);
+      color: var(--sl-text, #ffffff);
     }
 
     .sl-btn {
@@ -160,15 +175,17 @@ export function injectLibertyStyles(): void {
       border-radius: 999px;
       border: 1px solid rgba(255, 255, 255, 0.16);
       background: rgba(255, 255, 255, 0.08);
-      color: var(--spice-text, #ffffff);
+      color: var(--sl-text, var(--spice-text, #ffffff));
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      font-family: inherit;
+      transition: background 0.15s ease, transform 0.1s ease;
     }
 
     .sl-btn:hover:not(:disabled) {
-      background: rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.16);
     }
 
     .sl-btn:disabled {
@@ -177,13 +194,13 @@ export function injectLibertyStyles(): void {
     }
 
     .sl-btn-primary {
-      background: var(--spice-button, #1db954);
+      background: var(--sl-accent, var(--spice-button, #1db954));
       border-color: transparent;
-      color: #000000;
+      color: var(--sl-accent-fg, #000000);
     }
 
     .sl-btn-primary:hover:not(:disabled) {
-      background: var(--spice-button-active, #1ed760);
+      background: var(--sl-accent-hover, var(--spice-button-active, #1ed760));
     }
 
     .sl-btn-danger {
@@ -205,13 +222,14 @@ export function injectLibertyStyles(): void {
     .sl-overlay button:focus-visible,
     .sl-overlay input:focus-visible,
     .sl-overlay select:focus-visible,
-    .sl-overlay textarea:focus-visible {
-      outline: 2px solid var(--spice-button-active, #1ed760);
+    .sl-overlay textarea:focus-visible,
+    .sl-lyric-line:focus-visible {
+      outline: 2px solid var(--sl-accent, var(--spice-button-active, #1ed760));
       outline-offset: 2px;
     }
 
     .sl-card {
-      background: var(--spice-card, #181818);
+      background: var(--sl-surface, var(--spice-card, #181818));
       border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 8px;
       padding: 12px 14px;
@@ -237,8 +255,8 @@ export function injectLibertyStyles(): void {
     }
 
     .sl-track-row.sl-active-row {
-      border-color: var(--spice-button, #1db954);
-      background: rgba(29, 185, 84, 0.1);
+      border-color: var(--sl-accent, var(--spice-button, #1db954));
+      background: color-mix(in srgb, var(--sl-accent, #1db954) 12%, transparent);
     }
 
     .sl-cover {
@@ -252,7 +270,7 @@ export function injectLibertyStyles(): void {
       align-items: center;
       justify-content: center;
       font-size: 16px;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       overflow: hidden;
     }
 
@@ -280,7 +298,7 @@ export function injectLibertyStyles(): void {
 
     .sl-track-sub {
       font-size: 12px;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -317,12 +335,12 @@ export function injectLibertyStyles(): void {
     .sl-label {
       font-size: 12px;
       font-weight: 600;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
     }
 
     .sl-hint {
       font-size: 11px;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
     }
 
     .sl-error-box {
@@ -337,16 +355,16 @@ export function injectLibertyStyles(): void {
     .sl-ok-box {
       padding: 10px 12px;
       border-radius: 8px;
-      background: rgba(29, 185, 84, 0.14);
-      border: 1px solid rgba(29, 185, 84, 0.4);
-      color: #bbf7d0;
+      background: color-mix(in srgb, var(--sl-accent, #1db954) 15%, transparent);
+      border: 1px solid color-mix(in srgb, var(--sl-accent, #1db954) 45%, transparent);
+      color: var(--sl-text, #ffffff);
       font-size: 12px;
     }
 
     .sl-empty {
       padding: 28px 16px;
       text-align: center;
-      color: var(--spice-subtext, #b3b3b3);
+      color: var(--sl-subtext, var(--spice-subtext, #b3b3b3));
       font-size: 13px;
       border: 1px dashed rgba(255, 255, 255, 0.12);
       border-radius: 8px;
@@ -359,6 +377,83 @@ export function injectLibertyStyles(): void {
       font-size: 13px;
       cursor: pointer;
       user-select: none;
+    }
+
+    .sl-swatch {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      cursor: pointer;
+      padding: 0;
+    }
+
+    .sl-swatch[aria-pressed="true"] {
+      border-color: #ffffff;
+      transform: scale(1.12);
+    }
+
+    .sl-preview-box {
+      border-radius: 10px;
+      padding: 14px 16px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Native Spotify /lyrics synced replacement styles */
+    .sl-lyrics-container {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding: 24px 8px 64px;
+      width: 100%;
+    }
+
+    .sl-lyric-line {
+      font-size: clamp(22px, 2.5vw, 34px);
+      font-weight: 700;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
+      transition: color 0.18s ease, opacity 0.18s ease, transform 0.18s ease;
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+
+    .sl-lyric-passed {
+      color: var(--lyrics-color-passed, rgba(255, 255, 255, 0.45));
+      cursor: pointer;
+    }
+
+    .sl-lyric-active {
+      color: var(--lyrics-color-active, #ffffff);
+      text-shadow: 0 2px 16px rgba(0, 0, 0, 0.25);
+      cursor: pointer;
+    }
+
+    .sl-lyric-upcoming {
+      color: var(--lyrics-color-inactive, rgba(255, 255, 255, 0.65));
+      cursor: pointer;
+    }
+
+    .sl-lyric-passed:hover,
+    .sl-lyric-upcoming:hover {
+      color: var(--lyrics-color-active, #ffffff);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .sl-lyric-unsynced {
+      color: var(--lyrics-color-active, #ffffff);
+      opacity: 0.92;
+      font-weight: 600;
+    }
+
+    .sl-lyrics-footer {
+      margin-top: 20px;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0.65;
     }
   `;
   document.head.appendChild(style);

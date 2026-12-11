@@ -1,18 +1,14 @@
-import {
-  buildLibertyDbExport,
-  importLibertyDbJson,
-  importYmLibertyDb,
-  migrateRawTrackRecord,
-  type YmImportOptions,
-} from "./importer";
+import { buildLibertyDbExport, importLibertyDbJson, migrateRawTrackRecord } from "./importer";
 import { findExplicitReplacement, findMatchSuggestions } from "./matcher";
 import { deleteStoredMedia } from "./media-storage";
 import { generateRecordId, parseSpotifyTrackInput } from "./parser";
 import { RemoteLibertyDbClient, remoteEntryToTrackRecord } from "./remote-db";
 import type { VerificationResult } from "./spotify-verifier";
 import {
+  DEFAULT_APPEARANCE,
   DEFAULT_SETTINGS,
   LIBERTY_DB_SCHEMA_VERSION,
+  type AppearanceSettings,
   type ImportSummary,
   type LibertyDbSnapshot,
   type LibertySettings,
@@ -22,6 +18,7 @@ import {
   type SpotifyTrackMeta,
 } from "./types";
 
+const STORAGE_KEY_V3 = "spotify-liberty:liberty-db:v3";
 const STORAGE_KEY_V2 = "spotify-liberty:liberty-db:v2";
 const STORAGE_KEY_V1 = "spotify-liberty:liberty-db:v1";
 
@@ -86,12 +83,18 @@ export type NewTrackInput = Omit<
   | "isrc"
   | "sourceMeta"
   | "spotifyMeta"
+  | "sources"
+  | "preferredQuality"
+  | "lyrics"
 > & {
   id?: string;
   album?: string | null;
   isrc?: string | null;
   sourceMeta?: LibertyTrackRecord["sourceMeta"];
   spotifyMeta?: LibertyTrackRecord["spotifyMeta"];
+  sources?: LibertyTrackRecord["sources"];
+  preferredQuality?: LibertyTrackRecord["preferredQuality"];
+  lyrics?: LibertyTrackRecord["lyrics"];
   spotifyMatchStatus?: LibertyTrackRecord["spotifyMatchStatus"];
   spotifyMatchReason?: string | null;
   spotifyMatchCheckedAt?: string | null;
@@ -101,7 +104,14 @@ export type NewTrackInput = Omit<
 
 export class LibertyDbStore {
   private tracks: LibertyTrackRecord[] = [];
-  private settings: LibertySettings = { ...DEFAULT_SETTINGS };
+  private settings: LibertySettings = {
+    ...DEFAULT_SETTINGS,
+    appearance: {
+      ...DEFAULT_APPEARANCE,
+      palette: { ...DEFAULT_APPEARANCE.palette },
+      snow: { ...DEFAULT_APPEARANCE.snow },
+    },
+  };
   private listeners = new Set<StoreListener>();
   private storage: StorageBackend;
   private remoteDb: RemoteLibertyDbClient;
@@ -130,18 +140,22 @@ export class LibertyDbStore {
   }
 
   private load(): void {
-    const rawV2 = this.storage.getItem(STORAGE_KEY_V2);
-    const rawV1 = rawV2 ? null : this.storage.getItem(STORAGE_KEY_V1);
-    const raw = rawV2 ?? rawV1;
+    const rawV3 = this.storage.getItem(STORAGE_KEY_V3);
+    const rawV2 = rawV3 ? null : this.storage.getItem(STORAGE_KEY_V2);
+    const rawV1 = rawV3 || rawV2 ? null : this.storage.getItem(STORAGE_KEY_V1);
+    const raw = rawV3 ?? rawV2 ?? rawV1;
     if (!raw) return;
 
     try {
-      const parsed = JSON.parse(raw) as Partial<LibertyDbSnapshot> & { schemaVersion?: number; tracks?: unknown[] };
+      const parsed = JSON.parse(raw) as Partial<LibertyDbSnapshot> & {
+        schemaVersion?: number;
+        tracks?: unknown[];
+      };
       if (!parsed || !Array.isArray(parsed.tracks)) return;
 
       const now = new Date().toISOString();
       const loaded: LibertyTrackRecord[] = [];
-      let needsPersistMigration = Boolean(rawV1) || parsed.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION;
+      let needsPersistMigration = Boolean(rawV2 || rawV1) || parsed.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION;
 
       for (const item of parsed.tracks) {
         const res = migrateRawTrackRecord(item, now);
@@ -153,7 +167,17 @@ export class LibertyDbStore {
 
       this.tracks = loaded;
       if (parsed.settings && typeof parsed.settings === "object") {
-        this.settings = { ...DEFAULT_SETTINGS, ...parsed.settings };
+        const ps = parsed.settings as Partial<LibertySettings>;
+        this.settings = {
+          ...DEFAULT_SETTINGS,
+          ...ps,
+          appearance: {
+            ...DEFAULT_APPEARANCE,
+            ...(ps.appearance || {}),
+            palette: { ...DEFAULT_APPEARANCE.palette, ...(ps.appearance?.palette || {}) },
+            snow: { ...DEFAULT_APPEARANCE.snow, ...(ps.appearance?.snow || {}) },
+          },
+        };
       }
 
       if (needsPersistMigration) {
@@ -166,7 +190,7 @@ export class LibertyDbStore {
 
   private persist(): void {
     const snapshot = buildLibertyDbExport(this.tracks, this.settings);
-    this.storage.setItem(STORAGE_KEY_V2, JSON.stringify(snapshot));
+    this.storage.setItem(STORAGE_KEY_V3, JSON.stringify(snapshot));
     for (const listener of this.listeners) {
       try {
         listener();
@@ -190,9 +214,7 @@ export class LibertyDbStore {
   }
 
   getReplacements(): LibertyTrackRecord[] {
-    return this.tracks.filter(
-      (t) => t.spotifyTrackId !== null || t.yandexTrackId !== null || t.origin === "ym-liberty-db"
-    );
+    return this.tracks.filter((t) => t.spotifyTrackId !== null || !t.inLibrary);
   }
 
   getLibraryTracks(): LibertyTrackRecord[] {
@@ -200,12 +222,51 @@ export class LibertyDbStore {
   }
 
   getSettings(): LibertySettings {
-    return { ...this.settings };
+    return {
+      ...this.settings,
+      appearance: {
+        ...this.settings.appearance,
+        palette: { ...this.settings.appearance.palette },
+        snow: { ...this.settings.appearance.snow },
+      },
+    };
   }
 
   updateSettings(patch: Partial<LibertySettings>): void {
-    this.settings = { ...this.settings, ...patch };
+    this.settings = {
+      ...this.settings,
+      ...patch,
+      appearance: patch.appearance
+        ? {
+            ...this.settings.appearance,
+            ...patch.appearance,
+            palette: { ...this.settings.appearance.palette, ...(patch.appearance.palette || {}) },
+            snow: { ...this.settings.appearance.snow, ...(patch.appearance.snow || {}) },
+          }
+        : this.settings.appearance,
+    };
     this.persist();
+  }
+
+  updateAppearance(patch: Partial<AppearanceSettings>): void {
+    this.updateSettings({
+      appearance: {
+        ...this.settings.appearance,
+        ...patch,
+        palette: { ...this.settings.appearance.palette, ...(patch.palette || {}) },
+        snow: { ...this.settings.appearance.snow, ...(patch.snow || {}) },
+      },
+    });
+  }
+
+  resetAppearance(): void {
+    this.updateSettings({
+      appearance: {
+        ...DEFAULT_APPEARANCE,
+        palette: { ...DEFAULT_APPEARANCE.palette },
+        snow: { ...DEFAULT_APPEARANCE.snow },
+      },
+    });
   }
 
   addTrack(input: NewTrackInput): LibertyTrackRecord {
@@ -222,7 +283,6 @@ export class LibertyDbStore {
       id: input.id || generateRecordId(),
       spotifyTrackId: parsedSpotify?.id ?? null,
       spotifyUri: parsedSpotify?.uri ?? null,
-      yandexTrackId: input.yandexTrackId ?? null,
       spotifyMatchStatus:
         input.spotifyMatchStatus ??
         (parsedSpotify ? (input.spotifyMatchManuallyConfirmed ? "verified" : "unverified") : "unverified"),
@@ -241,6 +301,9 @@ export class LibertyDbStore {
       spotifyMeta: input.spotifyMeta ?? null,
       sourceType: input.sourceType,
       audioUrl: input.audioUrl,
+      sources: input.sources ?? [],
+      preferredQuality: input.preferredQuality ?? null,
+      lyrics: input.lyrics ?? null,
       mediaKey: input.mediaKey,
       fileName: input.fileName,
       mimeType: input.mimeType,
@@ -313,9 +376,6 @@ export class LibertyDbStore {
     return true;
   }
 
-  /**
-   * Explicitly binds a Spotify Track ID (manual user confirmation).
-   */
   bindSpotifyId(
     recordId: string,
     spotifyInput: string,
@@ -338,9 +398,6 @@ export class LibertyDbStore {
     });
   }
 
-  /**
-   * Applies the output of verifyTrackRecordAgainstSpotify() to an existing record.
-   */
   applyVerificationResult(recordId: string, result: VerificationResult): LibertyTrackRecord | null {
     const prev = this.getTrackById(recordId);
     if (!prev) return null;
@@ -370,24 +427,35 @@ export class LibertyDbStore {
   }
 
   /**
-   * Resolves active replacement by Spotify Track ID with explicit priority:
-   * 1. User's local LibertyDB record (if present & enabled -> plays user's record;
-   *    if present & explicitly disabled -> suppresses remote DB for this track!).
-   * 2. Cached verified entry from remote SpotifyLibertyDB.
+   * Resolves active replacement strictly by Spotify Track ID:
+   * 1. User's local LibertyDB record/override takes absolute priority (including explicit disable).
+   * 2. Verified entry from centralized SpotifyLibertyDB cache.
    */
   findReplacementForSpotifyTrack(spotifyIdOrUri: string | null | undefined): LibertyTrackRecord | null {
     if (!this.settings.globalReplacementsEnabled || !spotifyIdOrUri) return null;
     const parsed = parseSpotifyTrackInput(spotifyIdOrUri);
     if (!parsed) return null;
 
-    // Priority 1: User's own records / overrides
     const userOverride = this.tracks.find((t) => t.spotifyTrackId === parsed.id);
+    const remoteEntry = this.remoteDb.getBySpotifyTrackId(parsed.id);
     if (userOverride) {
-      return findExplicitReplacement([userOverride], parsed.id, true);
+      const resolved = findExplicitReplacement([userOverride], parsed.id, true);
+      if (!resolved) return null;
+      // Enrich migrated/legacy local records with confirmed source specs & lyrics from SpotifyLibertyDB when pointing to the same audioUrl
+      if (remoteEntry) {
+        const hasConfirmedLocal = resolved.sources.some((s) => s.confirmed);
+        const sameAudio = resolved.audioUrl && resolved.audioUrl === remoteEntry.audioUrl;
+        if (!hasConfirmedLocal && sameAudio && remoteEntry.sources.some((s) => s.confirmed)) {
+          return {
+            ...resolved,
+            sources: remoteEntry.sources,
+            lyrics: resolved.lyrics ?? remoteEntry.lyrics,
+          };
+        }
+      }
+      return resolved;
     }
 
-    // Priority 2: Remote SpotifyLibertyDB verified entry
-    const remoteEntry = this.remoteDb.getBySpotifyTrackId(parsed.id);
     if (remoteEntry) {
       return remoteEntryToTrackRecord(remoteEntry);
     }
@@ -407,13 +475,6 @@ export class LibertyDbStore {
     const res = importLibertyDbJson(rawJson, this.tracks, this.settings);
     this.tracks = res.tracks;
     this.settings = res.settings;
-    this.persist();
-    return res.summary;
-  }
-
-  importYmLiberty(rawJson: unknown, options?: YmImportOptions): ImportSummary {
-    const res = importYmLibertyDb(rawJson, this.tracks, options);
-    this.tracks = res.tracks;
     this.persist();
     return res.summary;
   }
