@@ -118,7 +118,7 @@ export class LibertyDbStore {
 
   constructor(storage?: StorageBackend, remoteDb?: RemoteLibertyDbClient) {
     this.storage = storage ?? getDefaultStorage();
-    this.remoteDb = remoteDb ?? new RemoteLibertyDbClient(this.storage);
+    this.remoteDb = remoteDb ?? new RemoteLibertyDbClient(storage ? this.storage : undefined);
     this.remoteDb.subscribe(() => {
       for (const listener of this.listeners) {
         try {

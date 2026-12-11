@@ -1392,12 +1392,63 @@
       updatedAt: entry.verification.checkedAt || ""
     };
   }
+  var REMOTE_IDB_NAME = "spotify-liberty-remote-db";
+  var REMOTE_IDB_STORE = "cache";
+  var REMOTE_IDB_KEY = "latest";
+  var remoteIdbPromise = null;
+  function openRemoteIdb() {
+    if (!remoteIdbPromise) {
+      remoteIdbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(REMOTE_IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(REMOTE_IDB_STORE)) {
+            req.result.createObjectStore(REMOTE_IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    return remoteIdbPromise;
+  }
+  async function idbReadRemoteCache() {
+    if (typeof indexedDB === "undefined") return null;
+    try {
+      const db = await openRemoteIdb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(REMOTE_IDB_STORE, "readonly");
+        const req = tx.objectStore(REMOTE_IDB_STORE).get(REMOTE_IDB_KEY);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return null;
+    }
+  }
+  async function idbWriteRemoteCache(state) {
+    if (typeof indexedDB === "undefined") return false;
+    try {
+      const db = await openRemoteIdb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(REMOTE_IDB_STORE, "readwrite");
+        tx.objectStore(REMOTE_IDB_STORE).put(state, REMOTE_IDB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   var RemoteLibertyDbClient = class {
     storage;
+    useIndexedDb;
     fetcher;
     state;
     listeners = /* @__PURE__ */ new Set();
+    hydrationPromise;
     constructor(storage, fetcher) {
+      this.useIndexedDb = !storage && typeof indexedDB !== "undefined";
       this.storage = storage ?? {
         getItem: (k) => {
           try {
@@ -1413,7 +1464,7 @@
           }
         }
       };
-      this.fetcher = fetcher ?? ((u) => fetch(u));
+      this.fetcher = fetcher ?? ((u) => fetch(u, { cache: "no-store" }));
       this.state = {
         url: DEFAULT_REMOTE_LIBERTY_DB_URL2,
         schemaVersion: null,
@@ -1425,35 +1476,122 @@
         tracks: {}
       };
       this.loadCache();
+      this.hydrationPromise = this.useIndexedDb ? this.hydrateFromIdb() : Promise.resolve();
+    }
+    toCompactStoragePayload() {
+      const compactTracks = {};
+      for (const [id, t] of Object.entries(this.state.tracks)) {
+        const hasCustomSources = t.sources.length > 1 || t.sources.some((s) => s.confirmed);
+        compactTracks[id] = [
+          t.title,
+          t.artists,
+          t.audioUrl,
+          t.album,
+          t.durationMs,
+          t.lyrics?.url ?? null,
+          hasCustomSources ? t.sources : null,
+          t.origin
+        ];
+      }
+      return {
+        compact: 1,
+        url: this.state.url,
+        schemaVersion: this.state.schemaVersion,
+        generatedAt: this.state.generatedAt,
+        fetchedAt: this.state.fetchedAt,
+        activeCount: this.state.activeCount,
+        invalidSkipped: this.state.invalidSkipped,
+        compactTracks
+      };
+    }
+    expandCompactTracks(raw) {
+      const out = {};
+      for (const [id, val] of Object.entries(raw)) {
+        if (!Array.isArray(val) || val.length < 3) continue;
+        const [title, artists, audioUrl, album, durationMs, lyricsUrl, customSources, origin] = val;
+        if (typeof title !== "string" || typeof audioUrl !== "string") continue;
+        const sources = Array.isArray(customSources) ? customSources : parseRemoteSources(null, audioUrl);
+        out[id] = {
+          spotifyTrackId: id,
+          spotifyUri: `spotify:track:${id}`,
+          title,
+          artists: Array.isArray(artists) ? artists : [],
+          album: typeof album === "string" ? album : null,
+          version: "\u041E\u0440\u0438\u0433\u0438\u043D\u0430\u043B",
+          durationMs: typeof durationMs === "number" ? durationMs : null,
+          audioUrl,
+          sources,
+          lyrics: typeof lyricsUrl === "string" ? { url: lyricsUrl, format: "lrc", offsetMs: 0 } : null,
+          origin: typeof origin === "string" ? origin : "spotify-liberty-db",
+          verification: { status: "verified", score: 1, checkedAt: "", reason: "\u041F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043E" }
+        };
+      }
+      return out;
+    }
+    applyParsedCache(parsed) {
+      if (!parsed) return;
+      let tracks = null;
+      if (parsed.compact === 1 && parsed.compactTracks && typeof parsed.compactTracks === "object") {
+        tracks = this.expandCompactTracks(parsed.compactTracks);
+      } else if (parsed.tracks && typeof parsed.tracks === "object") {
+        tracks = parsed.tracks;
+      }
+      if (!tracks) return;
+      this.state = {
+        url: typeof parsed.url === "string" ? parsed.url : DEFAULT_REMOTE_LIBERTY_DB_URL2,
+        schemaVersion: typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : null,
+        generatedAt: typeof parsed.generatedAt === "string" ? parsed.generatedAt : null,
+        fetchedAt: typeof parsed.fetchedAt === "string" ? parsed.fetchedAt : null,
+        activeCount: Object.keys(tracks).length,
+        invalidSkipped: typeof parsed.invalidSkipped === "number" ? parsed.invalidSkipped : 0,
+        lastError: null,
+        tracks
+      };
     }
     loadCache() {
       const raw = this.storage.getItem(REMOTE_DB_CACHE_KEY);
       if (!raw) return;
       try {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.tracks && typeof parsed.tracks === "object") {
-          this.state = {
-            url: typeof parsed.url === "string" ? parsed.url : DEFAULT_REMOTE_LIBERTY_DB_URL2,
-            schemaVersion: typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : null,
-            generatedAt: typeof parsed.generatedAt === "string" ? parsed.generatedAt : null,
-            fetchedAt: typeof parsed.fetchedAt === "string" ? parsed.fetchedAt : null,
-            activeCount: Object.keys(parsed.tracks).length,
-            invalidSkipped: typeof parsed.invalidSkipped === "number" ? parsed.invalidSkipped : 0,
-            lastError: null,
-            tracks: parsed.tracks
-          };
-        }
+        this.applyParsedCache(parsed);
       } catch {
       }
     }
-    saveCache() {
-      this.storage.setItem(REMOTE_DB_CACHE_KEY, JSON.stringify(this.state));
+    async hydrateFromIdb() {
+      const cached = await idbReadRemoteCache();
+      if (!cached || !cached.tracks && !cached.compactTracks) return;
+      const cachedTs = cached.fetchedAt ? Date.parse(cached.fetchedAt) : 0;
+      const currentTs = this.state.fetchedAt ? Date.parse(this.state.fetchedAt) : 0;
+      if (this.state.activeCount === 0 || cachedTs >= currentTs) {
+        this.applyParsedCache(cached);
+        this.notify();
+      }
+    }
+    notify() {
       for (const cb of this.listeners) {
         try {
           cb();
         } catch {
         }
       }
+    }
+    async saveCache() {
+      const compactPayload = this.toCompactStoragePayload();
+      let savedToIdb = false;
+      if (this.useIndexedDb) {
+        savedToIdb = await idbWriteRemoteCache(compactPayload);
+      }
+      if (savedToIdb) {
+        try {
+          if (typeof localStorage !== "undefined") {
+            localStorage.removeItem(REMOTE_DB_CACHE_KEY);
+          }
+        } catch {
+        }
+      } else {
+        this.storage.setItem(REMOTE_DB_CACHE_KEY, JSON.stringify(compactPayload));
+      }
+      this.notify();
     }
     subscribe(cb) {
       this.listeners.add(cb);
@@ -1474,10 +1612,11 @@
       return !Number.isFinite(age) || age >= cooldownMs;
     }
     async refresh(url, force = false, cooldownMs = DEFAULT_REFRESH_COOLDOWN_MS) {
+      await this.hydrationPromise;
       const urlCheck = validateHttpsAudioUrl(url);
       if (!urlCheck.valid || !urlCheck.normalized) {
         this.state.lastError = urlCheck.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 HTTPS URL \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u043E\u0439 \u0431\u0430\u0437\u044B.";
-        this.saveCache();
+        await this.saveCache();
         return { ok: false, updated: false, message: this.state.lastError };
       }
       if (!force && this.state.url === urlCheck.normalized && !this.shouldRefreshOnStartup(cooldownMs)) {
@@ -1518,7 +1657,7 @@
             lastError: null,
             tracks: validation.payload.tracks
           };
-          this.saveCache();
+          await this.saveCache();
           return {
             ok: true,
             updated: true,
@@ -1530,7 +1669,7 @@
       }
       const msg = `\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F SpotifyLibertyDB (${lastErr instanceof Error ? lastErr.message : String(lastErr)}). \u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043A\u0435\u0448 (${this.state.activeCount} \u0437\u0430\u043C\u0435\u043D).`;
       this.state = { ...this.state, lastError: msg };
-      this.saveCache();
+      await this.saveCache();
       return { ok: false, updated: false, message: msg };
     }
   };
@@ -1588,7 +1727,7 @@
     remoteDb;
     constructor(storage, remoteDb) {
       this.storage = storage ?? getDefaultStorage();
-      this.remoteDb = remoteDb ?? new RemoteLibertyDbClient(this.storage);
+      this.remoteDb = remoteDb ?? new RemoteLibertyDbClient(storage ? this.storage : void 0);
       this.remoteDb.subscribe(() => {
         for (const listener of this.listeners) {
           try {
@@ -6200,6 +6339,34 @@ ${fontCss}`;
           }
         )
       );
+      const remoteSt = this.store.getRemoteDb().getState();
+      const remoteSyncRow = document.createElement("div");
+      remoteSyncRow.className = "sl-row";
+      remoteSyncRow.style.marginTop = "8px";
+      const remoteMetaText = document.createElement("div");
+      remoteMetaText.className = "sl-hint";
+      remoteMetaText.style.flex = "1";
+      remoteMetaText.textContent = remoteSt.activeCount > 0 ? `\u0411\u0430\u0437\u0430 v${remoteSt.schemaVersion ?? "?"}: ${remoteSt.activeCount} \u0437\u0430\u043C\u0435\u043D \u2022 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E: ${remoteSt.fetchedAt ? new Date(remoteSt.fetchedAt).toLocaleString("ru-RU") : "\u2014"}` : remoteSt.lastError || "\u0411\u0430\u0437\u0430 \u0435\u0449\u0451 \u043D\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u0430.";
+      remoteSyncRow.appendChild(remoteMetaText);
+      const refreshSettingsBtn = document.createElement("button");
+      refreshSettingsBtn.type = "button";
+      refreshSettingsBtn.className = "sl-btn sl-btn-primary";
+      refreshSettingsBtn.textContent = "\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C SpotifyLibertyDB";
+      refreshSettingsBtn.disabled = this.busy;
+      refreshSettingsBtn.onclick = async () => {
+        this.busy = true;
+        this.statusMessage = { ok: true, text: "\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 SpotifyLibertyDB\u2026" };
+        this.render();
+        try {
+          const res = await this.store.refreshRemoteDb(true);
+          this.statusMessage = { ok: res.ok, text: res.message };
+        } finally {
+          this.busy = false;
+          this.render();
+        }
+      };
+      remoteSyncRow.appendChild(refreshSettingsBtn);
+      card.appendChild(remoteSyncRow);
       body.appendChild(card);
       const infoCard = document.createElement("div");
       infoCard.className = "sl-card";

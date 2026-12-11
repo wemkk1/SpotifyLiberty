@@ -2001,6 +2001,38 @@ export class LibertyPanel {
         }
       )
     );
+
+    const remoteSt = this.store.getRemoteDb().getState();
+    const remoteSyncRow = document.createElement("div");
+    remoteSyncRow.className = "sl-row";
+    remoteSyncRow.style.marginTop = "8px";
+    const remoteMetaText = document.createElement("div");
+    remoteMetaText.className = "sl-hint";
+    remoteMetaText.style.flex = "1";
+    remoteMetaText.textContent = remoteSt.activeCount > 0
+      ? `База v${remoteSt.schemaVersion ?? "?"}: ${remoteSt.activeCount} замен • Обновлено: ${remoteSt.fetchedAt ? new Date(remoteSt.fetchedAt).toLocaleString("ru-RU") : "—"}`
+      : remoteSt.lastError || "База ещё не загружена.";
+    remoteSyncRow.appendChild(remoteMetaText);
+
+    const refreshSettingsBtn = document.createElement("button");
+    refreshSettingsBtn.type = "button";
+    refreshSettingsBtn.className = "sl-btn sl-btn-primary";
+    refreshSettingsBtn.textContent = "Обновить SpotifyLibertyDB";
+    refreshSettingsBtn.disabled = this.busy;
+    refreshSettingsBtn.onclick = async () => {
+      this.busy = true;
+      this.statusMessage = { ok: true, text: "Обновление SpotifyLibertyDB…" };
+      this.render();
+      try {
+        const res = await this.store.refreshRemoteDb(true);
+        this.statusMessage = { ok: res.ok, text: res.message };
+      } finally {
+        this.busy = false;
+        this.render();
+      }
+    };
+    remoteSyncRow.appendChild(refreshSettingsBtn);
+    card.appendChild(remoteSyncRow);
     body.appendChild(card);
 
     const infoCard = document.createElement("div");
