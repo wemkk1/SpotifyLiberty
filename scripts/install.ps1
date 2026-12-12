@@ -4,52 +4,62 @@ param(
     [switch]$RestartSpotify
 )
 
-$ErrorActionPreference = "Stop"
-$ProjectRoot = Split-Path -Parent $PSScriptRoot
-$BundlePath = Join-Path $ProjectRoot "dist\spotify-liberty.js"
-
-if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) {
-    throw "Spicetify CLI не найден в PATH. Установите Spicetify с официального сайта https://spicetify.app и повторите попытку."
+$ErrorActionPreference = 'Stop'
+$Spicetify = (Get-Command spicetify -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+if (-not $Spicetify) {
+    throw 'Spicetify CLI не найден. Инструкция по установке доступна на https://spicetify.app/docs/getting-started/'
 }
 
-if ($Rebuild -or -not (Test-Path $BundlePath)) {
-    Write-Host "Сборка SpotifyLiberty..." -ForegroundColor Cyan
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+$BundlePath = Join-Path $ProjectRoot 'dist/spotify-liberty.js'
+if ($Rebuild) {
     Push-Location $ProjectRoot
     try {
         & npm.cmd run build
-        if ($LASTEXITCODE -ne 0) { throw "Сборка завершилась с ошибкой." }
+        if ($LASTEXITCODE -ne 0) { throw 'Сборка завершилась с ошибкой.' }
     } finally {
         Pop-Location
     }
 }
 
-$UserData = (spicetify path userdata).Trim()
-$ConfigPath = Join-Path $UserData "config-xpui.ini"
-$ExtensionsDir = Join-Path $UserData "Extensions"
-$TargetPath = Join-Path $ExtensionsDir "spotify-liberty.js"
-
-if (-not (Test-Path $ExtensionsDir)) {
-    New-Item -ItemType Directory -Force -Path $ExtensionsDir | Out-Null
+$UserData = (& $Spicetify.Source path userdata | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $UserData -or -not (Test-Path -LiteralPath $UserData -PathType Container)) {
+    throw 'Spicetify не вернул путь к своей папке. Проверьте настройку Spicetify.'
 }
 
-if (Test-Path $ConfigPath) {
-    $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $BackupPath = "$ConfigPath.spotify-liberty-$Stamp.bak"
-    Copy-Item $ConfigPath $BackupPath -Force
-    Write-Host "Сохранена резервная копия конфигурации Spicetify: $BackupPath" -ForegroundColor Green
+$ConfigPath = Join-Path $UserData 'config-xpui.ini'
+$ExtensionsDir = Join-Path $UserData 'Extensions'
+$TargetPath = Join-Path $ExtensionsDir 'spotify-liberty.js'
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf)) {
+    throw 'Готовая сборка не найдена. Распакуйте весь архив SpotifyLiberty и запустите scripts/install.ps1 из него.'
 }
 
-Copy-Item $BundlePath $TargetPath -Force
-Write-Host "Скопировано расширение: $TargetPath" -ForegroundColor Green
+$Registered = (& $Spicetify.Source config extensions | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать список расширений Spicetify.' }
 
-spicetify config extensions spotify-liberty.js
-if ($LASTEXITCODE -ne 0) { throw "Не удалось зарегистрировать расширение в Spicetify." }
+New-Item -ItemType Directory -Force -Path $ExtensionsDir | Out-Null
+if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.spotify-liberty-$Stamp.bak"
+}
+if (Test-Path -LiteralPath $TargetPath -PathType Leaf) {
+    Copy-Item -LiteralPath $TargetPath -Destination "$TargetPath.$Stamp.bak"
+}
+
+Copy-Item -LiteralPath $BundlePath -Destination $TargetPath -Force
+if ('spotify-liberty.js' -notin ($Registered -split '\|')) {
+    & $Spicetify.Source config extensions spotify-liberty.js
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось зарегистрировать SpotifyLiberty в Spicetify.' }
+}
 
 if ($RestartSpotify) {
-    Write-Host "Применение конфигурации Spicetify и перезапуск Spotify..." -ForegroundColor Yellow
-    spicetify apply
+    & $Spicetify.Source apply
 } else {
-    Write-Host "Применение конфигурации Spicetify без автоматического перезапуска Spotify..." -ForegroundColor Cyan
-    spicetify apply -n
-    Write-Host "Готово! Перезапустите Spotify Desktop вручную, чтобы загрузить SpotifyLiberty." -ForegroundColor Green
+    & $Spicetify.Source apply -n
+}
+if ($LASTEXITCODE -ne 0) { throw 'Spicetify не смог применить расширение.' }
+
+Write-Host "SpotifyLiberty установлен в $TargetPath" -ForegroundColor Green
+if (-not $RestartSpotify) {
+    Write-Host 'Чтобы загрузить расширение, перезапустите Spotify Desktop.'
 }

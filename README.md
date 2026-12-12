@@ -2,6 +2,14 @@
 
 Расширение для **Spotify Desktop (Windows)** на базе **Spicetify** с прямой интеграцией в **штатный плеер и штатный раздел текста песен Spotify**, подключением к централизованной базе **[SpotifyLibertyDB](https://github.com/wemkk1/SpotifyLibertyDB)** (только Spotify Track ID), разделом оформления (шрифты, темы, акцентный цвет, снег и эффекты), выбором качества аудио и личной музыкальной библиотекой.
 
+## Как выглядит замена
+
+«Как есть» — Баста и GUF, отметка **1:20**. На скриншотах видно, что в версии Spotify строка обрывается, а в версии с заменой SpotifyLiberty отображается целиком.
+
+| Версия Spotify с цензурой | Замена SpotifyLiberty без цензуры |
+| --- | --- |
+| ![Текст в версии Spotify с сокращённой строкой](docs/screenshots/kak-est-censored.png) | ![Текст в SpotifyLiberty с полной строкой](docs/screenshots/kak-est-uncensored.png) |
+
 ## Основные возможности
 
 1. **Штатный плеер Spotify (без отдельной плавающей панели)**:
@@ -97,16 +105,24 @@ python scripts/catalog.py --report
 3. Повтори проверку файлов, изучи отчёт и выполни `npm run typecheck`, `npm test`, `npm run build`. Для установки новой сборки см. следующий раздел.
 
 
-## Сборка и установка (Windows)
+## Установка на Windows
+
+Нужны Spotify Desktop и настроенный [Spicetify CLI](https://spicetify.app/docs/getting-started/). Скачай [ZIP-архив репозитория](https://github.com/wemkk1/SpotifyLiberty/archive/refs/heads/main.zip), распакуй его и открой PowerShell в папке `SpotifyLiberty-main`. Если GitHub запросит вход, используй аккаунт с доступом к репозиторию.
 
 ```powershell
-npm.cmd install
-npm.cmd run typecheck
-npm.cmd run test
-npm.cmd run build
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
 
-# Установка в Spicetify (сохраняет бэкап config-xpui.ini, не трогает чужие расширения)
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+Скрипт установит готовую сборку из `dist` и сохранит резервные копии прежней конфигурации и файла расширения, если они есть. После установки перезапусти Spotify. Для автоматического перезапуска добавь `-RestartSpotify`. Эту же команду можно выполнить из клона репозитория.
+
+### Сборка из исходников
+
+```powershell
+npm.cmd ci
+npm.cmd run typecheck
+npm.cmd test
+npm.cmd run build
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
 ---
