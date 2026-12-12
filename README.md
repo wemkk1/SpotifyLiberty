@@ -2,13 +2,13 @@
 
 Расширение для **Spotify Desktop (Windows)** на базе **Spicetify** с прямой интеграцией в **штатный плеер и штатный раздел текста песен Spotify**, подключением к централизованной базе **[SpotifyLibertyDB](https://github.com/wemkk1/SpotifyLibertyDB)** (только Spotify Track ID), разделом оформления (шрифты, темы, акцентный цвет, снег и эффекты), выбором качества аудио и личной музыкальной библиотекой.
 
-## Как выглядит замена
+## Пример отображения текста
 
-«Как есть» — Баста и GUF, отметка **1:20**. На скриншотах видно, что в версии Spotify строка обрывается, а в версии с заменой SpotifyLiberty отображается целиком.
+«Как есть» — Баста и GUF, отметка **1:20**. В Spotify строка показана в сокращённом виде, а в SpotifyLiberty она отображается целиком. В этом примере при воспроизведении звучит цензурированная версия.
 
-| Версия Spotify с цензурой | Замена SpotifyLiberty без цензуры |
+| Сокращённая строка в Spotify | Полная строка в SpotifyLiberty |
 | --- | --- |
-| ![Текст в версии Spotify с сокращённой строкой](docs/screenshots/kak-est-censored.png) | ![Текст в SpotifyLiberty с полной строкой](docs/screenshots/kak-est-uncensored.png) |
+| ![Сокращённая строка в Spotify](docs/screenshots/kak-est-censored.png) | ![Полная строка в SpotifyLiberty](docs/screenshots/kak-est-uncensored.png) |
 
 ## Основные возможности
 
