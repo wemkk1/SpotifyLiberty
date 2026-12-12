@@ -122,6 +122,7 @@ export class NativeLyricsBridge {
       artist: rec.artist,
       durationSec: st.durationSec > 0 ? st.durationSec : rec.durationMs ? rec.durationMs / 1000 : null,
       customLyrics: rec.lyrics,
+      localOnly: rec.sourceType !== "https_url" || rec.inLibrary,
       globalOffsetMs,
     });
 

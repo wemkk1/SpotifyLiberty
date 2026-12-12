@@ -1,3 +1,5 @@
+import { getCatalogTrack } from "./catalog";
+import { safeAppearance } from "./security";
 import { buildLibertyDbExport, importLibertyDbJson, migrateRawTrackRecord } from "./importer";
 import { findExplicitReplacement, findMatchSuggestions } from "./matcher";
 import { deleteStoredMedia } from "./media-storage";
@@ -53,6 +55,7 @@ function getDefaultStorage(): StorageBackend {
       try {
         if (typeof localStorage !== "undefined") {
           localStorage.setItem(key, value);
+          return;
         }
       } catch {
         // ignore
@@ -60,10 +63,12 @@ function getDefaultStorage(): StorageBackend {
       try {
         if (typeof Spicetify !== "undefined" && Spicetify.LocalStorage) {
           Spicetify.LocalStorage.set(key, value);
+          return;
         }
       } catch {
         // ignore
       }
+      throw new Error("Не удалось сохранить LibertyDB. Проверьте свободное место.");
     },
   };
 }
@@ -112,6 +117,8 @@ export class LibertyDbStore {
       snow: { ...DEFAULT_APPEARANCE.snow },
     },
   };
+  private savedTracks = this.tracks;
+  private savedSettings = this.settings;
   private listeners = new Set<StoreListener>();
   private storage: StorageBackend;
   private remoteDb: RemoteLibertyDbClient;
@@ -171,15 +178,12 @@ export class LibertyDbStore {
         this.settings = {
           ...DEFAULT_SETTINGS,
           ...ps,
-          appearance: {
-            ...DEFAULT_APPEARANCE,
-            ...(ps.appearance || {}),
-            palette: { ...DEFAULT_APPEARANCE.palette, ...(ps.appearance?.palette || {}) },
-            snow: { ...DEFAULT_APPEARANCE.snow, ...(ps.appearance?.snow || {}) },
-          },
+          appearance: safeAppearance(ps.appearance),
         };
       }
 
+      this.savedTracks = this.tracks;
+      this.savedSettings = this.settings;
       if (needsPersistMigration) {
         this.persist();
       }
@@ -189,8 +193,17 @@ export class LibertyDbStore {
   }
 
   private persist(): void {
-    const snapshot = buildLibertyDbExport(this.tracks, this.settings);
-    this.storage.setItem(STORAGE_KEY_V3, JSON.stringify(snapshot));
+    try {
+      const snapshot = buildLibertyDbExport(this.tracks, this.settings);
+      this.storage.setItem(STORAGE_KEY_V3, JSON.stringify(snapshot));
+      this.savedTracks = this.tracks;
+      this.savedSettings = this.settings;
+    } catch (error) {
+      this.tracks = this.savedTracks;
+      this.settings = this.savedSettings;
+      if (typeof Spicetify !== "undefined") Spicetify.showNotification("Изменения не сохранены. Освободите место и повторите.", true);
+      throw error;
+    }
     for (const listener of this.listeners) {
       try {
         listener();
@@ -360,6 +373,15 @@ export class LibertyDbStore {
       updatedAt: now,
     };
 
+    if (updated.audioUrl !== prev.audioUrl || updated.mediaKey !== prev.mediaKey || updated.sourceType !== prev.sourceType ||
+        (patch.sources && JSON.stringify(patch.sources) !== JSON.stringify(prev.sources))) {
+      updated.sources = patch.sources ?? [];
+      updated.spotifyMatchStatus = "unverified";
+      updated.spotifyMatchReason = null;
+      updated.spotifyMatchCheckedAt = null;
+      updated.spotifyMatchManuallyConfirmed = patch.spotifyMatchManuallyConfirmed === true;
+      if (!updated.spotifyMatchManuallyConfirmed) updated.replacementEnabled = false;
+    }
     const nextList = [...this.tracks];
     nextList[idx] = updated;
     this.tracks = nextList;
@@ -402,8 +424,8 @@ export class LibertyDbStore {
     const prev = this.getTrackById(recordId);
     if (!prev) return null;
 
-    const shouldAutoEnable =
-      result.spotifyMatchStatus === "verified" && Boolean(result.spotifyTrackId);
+    // A metadata match says nothing about whether the audio URL is trusted.
+    const keepEnabled = prev.replacementEnabled && prev.spotifyTrackId === result.spotifyTrackId;
 
     return this.updateTrack(recordId, {
       spotifyTrackId: result.spotifyTrackId,
@@ -422,7 +444,7 @@ export class LibertyDbStore {
       replacementEnabled:
         result.spotifyMatchStatus === "mismatch"
           ? false
-          : prev.replacementEnabled || shouldAutoEnable,
+          : keepEnabled,
     });
   }
 
@@ -457,6 +479,7 @@ export class LibertyDbStore {
     }
 
     if (remoteEntry) {
+      if (this.remoteDb.getState().url === DEFAULT_SETTINGS.remoteLibertyDbUrl && getCatalogTrack(parsed.id)?.hash === null) return null;
       return remoteEntryToTrackRecord(remoteEntry);
     }
 

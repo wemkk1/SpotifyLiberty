@@ -1,3 +1,5 @@
+import { safeAppearance } from "./security";
+import { parseRemoteLyrics } from "./remote-db";
 import {
   generateRecordId,
   isYandexTrackId,
@@ -286,10 +288,7 @@ export function migrateRawTrackRecord(
       r.preferredQuality === "low"
         ? r.preferredQuality
         : null,
-    lyrics:
-      r.lyrics && typeof r.lyrics === "object" && !Array.isArray(r.lyrics)
-        ? (r.lyrics as LibertyTrackRecord["lyrics"])
-        : null,
+    lyrics: parseRemoteLyrics(r.lyrics),
     mediaKey: typeof r.mediaKey === "string" ? r.mediaKey : null,
     fileName: typeof r.fileName === "string" ? r.fileName : null,
     mimeType: typeof r.mimeType === "string" ? r.mimeType : null,
@@ -374,7 +373,7 @@ export function importLibertyDbJson(
     return { tracks: [...existingTracks], settings: { ...existingSettings }, summary };
   }
 
-  if (!Array.isArray(obj.tracks)) {
+  if (!Array.isArray(obj.tracks) || obj.tracks.length > 20000) {
     summary.errors.push("Поле tracks отсутствует или не является массивом.");
     return { tracks: [...existingTracks], settings: { ...existingSettings }, summary };
   }
@@ -392,6 +391,27 @@ export function importLibertyDbJson(
     if (res.migrated || obj.schemaVersion !== LIBERTY_DB_SCHEMA_VERSION) summary.migrated++;
 
     const incoming = res.record;
+    // A file cannot authorize sources, supply trusted verification candidates,
+    // or attach an arbitrary handle from the local media store.
+    incoming.spotifyMatchCandidates = [];
+    incoming.spotifyMeta = null;
+    if (incoming.sourceMeta && (typeof incoming.sourceMeta.title !== "string" ||
+        !Array.isArray(incoming.sourceMeta.artists) ||
+        !incoming.sourceMeta.artists.every(artist => typeof artist === "string") ||
+        (incoming.sourceMeta.version != null && typeof incoming.sourceMeta.version !== "string") ||
+        (incoming.sourceMeta.album != null && typeof incoming.sourceMeta.album !== "string") ||
+        (incoming.sourceMeta.isrc != null && typeof incoming.sourceMeta.isrc !== "string"))) {
+      incoming.sourceMeta = null;
+    }
+    incoming.spotifyMatchManuallyConfirmed = false;
+    incoming.replacementEnabled = false;
+    if (incoming.mediaKey && !existingTracks.some(t => t.id === incoming.id &&
+        t.mediaKey === incoming.mediaKey && t.sourceType === incoming.sourceType)) incoming.mediaKey = null;
+    if (incoming.spotifyTrackId) {
+      incoming.spotifyMatchStatus = "unverified";
+      incoming.spotifyMatchCheckedAt = null;
+      incoming.spotifyMatchReason = "Подтвердите источник после импорта";
+    }
     const existingIdx = findExistingIndex(merged, {
       id: incoming.id,
       spotifyTrackId: incoming.spotifyTrackId,
@@ -442,7 +462,22 @@ export function importLibertyDbJson(
         updatedAt: now,
       };
 
-      const changed =
+      const sourceChanged = prev.sourceType !== next.sourceType || prev.audioUrl !== next.audioUrl || prev.spotifyTrackId !== next.spotifyTrackId ||
+        JSON.stringify(prev.sources) !== JSON.stringify(next.sources);
+      if (sourceChanged) {
+        next.spotifyMatchStatus = "unverified";
+        next.spotifyMatchManuallyConfirmed = false;
+        next.spotifyMatchCheckedAt = null;
+        next.spotifyMeta = null;
+        next.spotifyMatchCandidates = [];
+        next.spotifyMatchReason = "Подтвердите источник после импорта";
+        next.replacementEnabled = false;
+      } else {
+        next.replacementEnabled = prev.replacementEnabled;
+        next.spotifyMatchStatus = prev.spotifyMatchStatus;
+        next.spotifyMatchReason = prev.spotifyMatchReason;
+      }
+      const changed = sourceChanged ||
         prev.spotifyTrackId !== next.spotifyTrackId ||
         prev.spotifyMatchStatus !== next.spotifyMatchStatus ||
         prev.title !== next.title ||
@@ -471,26 +506,10 @@ export function importLibertyDbJson(
     const s = obj.settings as Record<string, unknown>;
     nextSettings = {
       ...nextSettings,
-      globalReplacementsEnabled:
-        typeof s.globalReplacementsEnabled === "boolean"
-          ? s.globalReplacementsEnabled
-          : nextSettings.globalReplacementsEnabled,
-      fallbackToSpotifyOnError:
-        typeof s.fallbackToSpotifyOnError === "boolean"
-          ? s.fallbackToSpotifyOnError
-          : nextSettings.fallbackToSpotifyOnError,
       showActiveIndicator:
         typeof s.showActiveIndicator === "boolean"
           ? s.showActiveIndicator
           : nextSettings.showActiveIndicator,
-      remoteLibertyDbUrl:
-        typeof s.remoteLibertyDbUrl === "string" && validateHttpsAudioUrl(s.remoteLibertyDbUrl).valid
-          ? s.remoteLibertyDbUrl.trim()
-          : nextSettings.remoteLibertyDbUrl,
-      autoRefreshRemoteDb:
-        typeof s.autoRefreshRemoteDb === "boolean"
-          ? s.autoRefreshRemoteDb
-          : nextSettings.autoRefreshRemoteDb,
       preferredAudioQuality:
         s.preferredAudioQuality === "auto" ||
         s.preferredAudioQuality === "lossless" ||
@@ -507,21 +526,7 @@ export function importLibertyDbJson(
         typeof s.lyricsOffsetMs === "number" && Number.isFinite(s.lyricsOffsetMs)
           ? s.lyricsOffsetMs
           : nextSettings.lyricsOffsetMs,
-      appearance:
-        s.appearance && typeof s.appearance === "object" && !Array.isArray(s.appearance)
-          ? {
-              ...DEFAULT_APPEARANCE,
-              ...(s.appearance as Partial<LibertySettings["appearance"]>),
-              palette: {
-                ...DEFAULT_APPEARANCE.palette,
-                ...((s.appearance as { palette?: Partial<LibertySettings["appearance"]["palette"]> }).palette || {}),
-              },
-              snow: {
-                ...DEFAULT_APPEARANCE.snow,
-                ...((s.appearance as { snow?: Partial<LibertySettings["appearance"]["snow"]> }).snow || {}),
-              },
-            }
-          : nextSettings.appearance,
+      appearance: s.appearance ? safeAppearance(s.appearance as LibertySettings["appearance"]) : nextSettings.appearance,
     };
   }
 

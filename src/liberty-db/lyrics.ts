@@ -1,3 +1,5 @@
+import { boundedText } from "./security";
+import { validateHttpsAudioUrl } from "./parser";
 import type { LyricsSourceConfig } from "./types";
 
 export interface LyricLine {
@@ -153,6 +155,7 @@ export function findActiveLyricIndex(doc: ParsedLyricsDocument | null, positionM
  * 4. Plain unsynced fallback (never fabricates fake timestamps!)
  */
 export async function resolveLyricsForTrack(params: {
+  localOnly?: boolean;
   spotifyTrackId: string | null;
   title: string;
   artist: string;
@@ -182,14 +185,14 @@ export async function resolveLyricsForTrack(params: {
 
   if (params.customLyrics?.url) {
     try {
-      const resp = await fetch(params.customLyrics.url);
-      if (resp.ok) {
+      if (validateHttpsAudioUrl(params.customLyrics.url).valid) {
+        const text = await boundedText(params.customLyrics.url, 512 * 1024);
         const fmt = params.customLyrics.format || (params.customLyrics.url.endsWith(".json") ? "json" : "lrc");
         if (fmt === "json") {
-          const parsed = parseJsonLyrics(await resp.json(), baseOffset, "SpotifyLibertyDB (синхр. с оригиналом)");
+          const parsed = parseJsonLyrics(JSON.parse(text), baseOffset, "SpotifyLibertyDB (синхр. с оригиналом)");
           if (parsed) return parsed;
         } else {
-          const text = await resp.text();
+
           if (fmt === "text") {
             return {
               syncType: "UNSYNCED",
@@ -212,12 +215,12 @@ export async function resolveLyricsForTrack(params: {
 
   // Tier 2: Check LRCLIB for uncensored synced LRC matching exact duration (for Russian/censored originals)
   let lrclibPlainFallback: ParsedLyricsDocument | null = null;
-  if (params.title) {
+  if (params.title && !params.localOnly) {
     try {
       const q = encodeURIComponent(`${params.artist || ""} ${params.title}`.trim());
-      const resp = await fetch(`https://lrclib.net/api/search?q=${q}`);
-      if (resp.ok) {
-        const items = (await resp.json()) as Array<{
+      const text = await boundedText(`https://lrclib.net/api/search?q=${q}`, 2 * 1024 * 1024);
+      {
+        const items = JSON.parse(text) as Array<{
           trackName?: string;
           artistName?: string;
           duration?: number;

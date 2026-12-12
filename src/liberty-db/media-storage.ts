@@ -234,7 +234,7 @@ export interface ResolvedPlaybackSource {
 export function buildMirrorFallbackUrls(url: string): string[] {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname === "huggingface.co") {
+    if (parsed.hostname === "huggingface.co" && !parsed.search && !parsed.hash && /^\/datasets\/naloz\/YMliberty\/resolve\/main\/tracks\/\d+\.mp3$/.test(parsed.pathname)) {
       const mirror = new URL(url);
       mirror.hostname = "hf-mirror.com";
       return [mirror.toString()];

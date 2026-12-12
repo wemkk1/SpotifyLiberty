@@ -227,7 +227,7 @@ export async function importCustomFontFile(): Promise<{ key: string; name: strin
         return;
       }
       const ext = file.name.split(".").pop()?.toLowerCase() || "";
-      if (!["woff2", "woff", "ttf"].includes(ext)) {
+      if (file.size > 12 * 1024 * 1024 || !["woff2", "woff", "ttf"].includes(ext)) {
         resolve(null);
         return;
       }

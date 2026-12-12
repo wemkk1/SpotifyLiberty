@@ -74,6 +74,12 @@ export function validateHttpsAudioUrl(
     return { valid: false, error: "Поддерживаются только прямые ссылки по протоколу HTTPS." };
   }
 
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (parsed.username || parsed.password || parsed.port || !host.includes(".") ||
+      /(?:^|\.)(?:localhost|local|internal|lan)$/.test(host) ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) {
+    return { valid: false, error: "Нужен публичный HTTPS-домен без учётных данных и нестандартного порта." };
+  }
   if (!parsed.hostname) {
     return { valid: false, error: "В URL отсутствует домен." };
   }
@@ -96,7 +102,7 @@ export function validateCoverUrl(
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:") {
+    if (validateHttpsAudioUrl(trimmed).valid) {
       return { valid: true, normalized: parsed.toString() };
     }
     return { valid: false, normalized: null, error: "Обложка должна быть HTTPS-ссылкой или data:image." };

@@ -1,0 +1,123 @@
+{
+  "sha256": "ad4089f1cb374faffb6e74c379e31d87dc07fab0c8c5d5c31259bcc90785b81a",
+  "files": {
+    "ok": 3001,
+    "no_reference": 12
+  },
+  "spotifyIds": {
+    "ok": 3598,
+    "no_reference": 13
+  },
+  "censoredMatches": [],
+  "issues": [
+    {
+      "spotifyTrackId": "0eIsIiM5UPqqtpNxRcRLvY",
+      "title": "ЗВУЧИТ КАК ПЛАН - KREEM’S INTRO",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "1KmHT8tuT7NkQT1WbEPAdN",
+      "title": "THE GOOD, THE BAD & THE UGLY",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "24snK3Cuxvx61jMSB5CfMs",
+      "title": "WILD EA$T 2",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "3exxzA8L1icTrzyU5KPyrD",
+      "title": "Слёзы Аиши (First Day Out)",
+      "artists": [
+        "OG Buda"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "3j1Rz5mBhW3kGMsaf5EFRl",
+      "title": "JOOT'",
+      "artists": [
+        "SALUKI",
+        "104"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "4RqGYILeN2jUz55STzfNtX",
+      "title": "ВСТРЕТИМСЯ У КАССЫ",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "4gDHXjopJFPD0SyeH2gyDz",
+      "title": "ТАК ЛЕГКО ЗАМЁРЗНУТЬ",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "5OT1j9YzK7iy2t2kBdoB3b",
+      "title": "MAGDALENE",
+      "artists": [
+        "SALUKI",
+        "OG Buda",
+        "Sabu"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "5xFXQXU6yf7Ndn4voYrC9f",
+      "title": "пока сердце бьется",
+      "artists": [
+        "fleurnothappy",
+        "euro91"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "649n0mzrRX0mY9KnX85y3Y",
+      "title": "LUNI ANA’S SONG",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "6XQDRyk1cN1hTtPROj9aYu",
+      "title": "MOSKVICHKA",
+      "artists": [
+        "SALUKI",
+        "Найк Борзов"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "7DhYpG7RX1WYrk8qyOM6mW",
+      "title": "HAHAHA",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    },
+    {
+      "spotifyTrackId": "7jRmt2N53DOKfutZTNcnLE",
+      "title": "HAHAHA",
+      "artists": [
+        "SALUKI"
+      ],
+      "status": "no_reference"
+    }
+  ]
+}

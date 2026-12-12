@@ -126,14 +126,7 @@ async function bootstrap(): Promise<void> {
 
   win.__SpotifyLiberty = {
     version: "4.0.0",
-    store,
-    engine,
-    lyricsBridge: nativeLyrics,
-    effects,
     openPanel: (tab?: string) => panel.open(tab as never),
-    recheckRecord: (id: string) => panel.recheckRecord(id),
-    recheckAll: () => panel.recheckAllRecords(),
-    refreshRemoteDb: (force = true) => store.refreshRemoteDb(force),
     destroy: () => {
       unsubVisuals();
       detach();

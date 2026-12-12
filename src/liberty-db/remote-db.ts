@@ -1,3 +1,5 @@
+import { catalogDigest, getCatalogTrack } from "./catalog";
+import { boundedText } from "./security";
 import { isYandexTrackId, parseSpotifyTrackInput, validateHttpsAudioUrl } from "./parser";
 import { formatVariantLabel, inferFormatFromUrl, inferTier } from "./quality";
 import type { AudioSourceVariant, LibertyTrackRecord, LyricsSourceConfig } from "./types";
@@ -128,7 +130,7 @@ function parseRemoteSources(rawSources: unknown, primaryUrl: string): AudioSourc
   return out;
 }
 
-function parseRemoteLyrics(raw: unknown): LyricsSourceConfig | null {
+export function parseRemoteLyrics(raw: unknown): LyricsSourceConfig | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   let url: string | null = null;
@@ -191,7 +193,7 @@ export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult 
     const r = val as Record<string, unknown>;
     const rawSpId = typeof r.spotifyTrackId === "string" ? r.spotifyTrackId : keyId;
     const parsedSp = parseSpotifyTrackInput(rawSpId);
-    if (!parsedSp || isYandexTrackId(rawSpId)) {
+    if (!parsedSp || keyId !== parsedSp.id || isYandexTrackId(rawSpId)) {
       invalidSkipped++;
       continue;
     }
@@ -243,7 +245,7 @@ export function validateRemoteLibertyDb(raw: unknown): RemoteDbValidationResult 
   }
 
   const activeCount = Object.keys(cleanTracks).length;
-  if (activeCount === 0 && Object.keys(obj.tracks as Record<string, unknown>).length > 0) {
+  if (activeCount === 0 || activeCount > 20000) {
     return {
       valid: false,
       activeCount: 0,
@@ -388,7 +390,18 @@ export class RemoteLibertyDbClient {
         }
       },
     };
-    this.fetcher = fetcher ?? ((u) => fetch(u, { cache: "no-store" }));
+    this.fetcher = fetcher ?? (async (url) => {
+      const body = await boundedText(url, 12 * 1024 * 1024);
+      const target = new URL(url);
+      const official = url.split("?")[0] === DEFAULT_REMOTE_LIBERTY_DB_URL ||
+        target.href.startsWith("https://cdn.jsdelivr.net/gh/wemkk1/SpotifyLibertyDB@main/list.json?");
+      if (official) {
+        const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+        const digest = Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, "0")).join("");
+        if (digest !== catalogDigest) throw new Error("Хеш базы изменился. Обновите проверенный индекс расширения.");
+      }
+      return { ok: true, status: 200, json: async () => JSON.parse(body) };
+    });
 
     this.state = {
       url: DEFAULT_REMOTE_LIBERTY_DB_URL,
@@ -416,14 +429,17 @@ export class RemoteLibertyDbClient {
         t.audioUrl,
         t.album,
         t.durationMs,
-        t.lyrics?.url ?? null,
+        t.lyrics,
         hasCustomSources ? t.sources : null,
         t.origin,
+        t.version,
+        t.verification,
       ];
     }
     return {
       compact: 1,
       url: this.state.url,
+      revision: catalogDigest,
       schemaVersion: this.state.schemaVersion,
       generatedAt: this.state.generatedAt,
       fetchedAt: this.state.fetchedAt,
@@ -437,7 +453,7 @@ export class RemoteLibertyDbClient {
     const out: Record<string, RemoteDbEntry> = {};
     for (const [id, val] of Object.entries(raw)) {
       if (!Array.isArray(val) || val.length < 3) continue;
-      const [title, artists, audioUrl, album, durationMs, lyricsUrl, customSources, origin] = val;
+      const [title, artists, audioUrl, album, durationMs, lyricsUrl, customSources, origin, version, verification] = val;
       if (typeof title !== "string" || typeof audioUrl !== "string") continue;
       const sources = Array.isArray(customSources)
         ? (customSources as AudioSourceVariant[])
@@ -448,20 +464,20 @@ export class RemoteLibertyDbClient {
         title,
         artists: Array.isArray(artists) ? (artists as string[]) : [],
         album: typeof album === "string" ? album : null,
-        version: "Оригинал",
+        version: typeof version === "string" ? version : "Оригинал",
         durationMs: typeof durationMs === "number" ? durationMs : null,
         audioUrl,
         sources,
-        lyrics: typeof lyricsUrl === "string" ? { url: lyricsUrl, format: "lrc", offsetMs: 0 } : null,
+        lyrics: parseRemoteLyrics(typeof lyricsUrl === "string" ? { url: lyricsUrl } : lyricsUrl),
         origin: typeof origin === "string" ? origin : "spotify-liberty-db",
-        verification: { status: "verified", score: 1, checkedAt: "", reason: "Проверено" },
+        verification: verification ? verification as RemoteDbVerificationInfo : { status: "verified", score: 0, checkedAt: "", reason: "Старый кеш" },
       };
     }
     return out;
   }
 
   private applyParsedCache(parsed: (Partial<RemoteDbCacheState> & { compact?: number; compactTracks?: Record<string, unknown> }) | null): void {
-    if (!parsed) return;
+    if (!parsed || (parsed as { revision?: string }).revision !== catalogDigest) return;
     let tracks: Record<string, RemoteDbEntry> | null = null;
     if (parsed.compact === 1 && parsed.compactTracks && typeof parsed.compactTracks === "object") {
       tracks = this.expandCompactTracks(parsed.compactTracks);
@@ -469,6 +485,9 @@ export class RemoteLibertyDbClient {
       tracks = parsed.tracks;
     }
     if (!tracks) return;
+    const validated = validateRemoteLibertyDb({ dbName: "SpotifyLibertyDB", schemaVersion: parsed.schemaVersion, tracks });
+    if (!validated.payload) return;
+    tracks = validated.payload.tracks;
     this.state = {
       url: typeof parsed.url === "string" ? parsed.url : DEFAULT_REMOTE_LIBERTY_DB_URL,
       schemaVersion: typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : null,
@@ -591,7 +610,7 @@ export class RemoteLibertyDbClient {
     const ghRawMatch = urlCheck.normalized.match(
       /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.+)$/
     );
-    if (ghRawMatch) {
+    if (ghRawMatch && urlCheck.normalized === DEFAULT_REMOTE_LIBERTY_DB_URL) {
       const [, owner, repo, branch, filePath] = ghRawMatch;
       candidates.push(`https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`);
     }
@@ -610,6 +629,15 @@ export class RemoteLibertyDbClient {
           throw new Error(validation.error || "Некорректная схема JSON.");
         }
 
+        if (urlCheck.normalized === DEFAULT_REMOTE_LIBERTY_DB_URL) {
+          for (const entry of Object.values(validation.payload.tracks)) {
+            const reference = getCatalogTrack(entry.spotifyTrackId);
+            if (reference?.alternate) {
+              entry.audioUrl = reference.alternate;
+              entry.sources = parseRemoteSources(null, entry.audioUrl);
+            }
+          }
+        }
         this.state = {
           url: urlCheck.normalized,
           schemaVersion: validation.payload.schemaVersion,

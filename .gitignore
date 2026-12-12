@@ -30,3 +30,6 @@ liberty-db.local.json
 Thumbs.db
 .vscode/
 .idea/
+
+.catalog-audit/
+__pycache__/
