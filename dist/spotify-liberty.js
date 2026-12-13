@@ -1,761 +1,6 @@
 /* SpotifyLiberty v1.0.0 | MIT License | Spicetify Extension */
 "use strict";
 (() => {
-  // src/liberty-db/audio-tags.ts
-  function decodeTextFrame(bytes, encoding) {
-    if (bytes.length === 0) return "";
-    try {
-      if (encoding === 0) {
-        let end = bytes.length;
-        while (end > 0 && bytes[end - 1] === 0) end--;
-        return new TextDecoder("latin1").decode(bytes.subarray(0, end)).trim();
-      }
-      if (encoding === 1) {
-        let end = bytes.length;
-        while (end > 1 && bytes[end - 1] === 0 && bytes[end - 2] === 0) end -= 2;
-        const sliced = bytes.subarray(0, end);
-        if (sliced.length >= 2 && sliced[0] === 254 && sliced[1] === 255) {
-          return new TextDecoder("utf-16be").decode(sliced.subarray(2)).trim();
-        }
-        const start = sliced.length >= 2 && sliced[0] === 255 && sliced[1] === 254 ? 2 : 0;
-        return new TextDecoder("utf-16le").decode(sliced.subarray(start)).trim();
-      }
-      if (encoding === 2) {
-        return new TextDecoder("utf-16be").decode(bytes).replace(/\0+$/, "").trim();
-      }
-      return new TextDecoder("utf-8").decode(bytes).replace(/\0+$/, "").trim();
-    } catch {
-      return "";
-    }
-  }
-  function uint8ToBase64(bytes) {
-    let binary = "";
-    const chunk = 32768;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  }
-  function parseApicFrame(payload) {
-    if (payload.length < 10) return void 0;
-    const encoding = payload[0];
-    let idx = 1;
-    while (idx < payload.length && payload[idx] !== 0) idx++;
-    const mime = new TextDecoder("latin1").decode(payload.subarray(1, idx)).trim() || "image/jpeg";
-    idx++;
-    if (idx >= payload.length) return void 0;
-    idx++;
-    if (encoding === 1 || encoding === 2) {
-      while (idx + 1 < payload.length && !(payload[idx] === 0 && payload[idx + 1] === 0)) {
-        idx += 2;
-      }
-      idx += 2;
-    } else {
-      while (idx < payload.length && payload[idx] !== 0) idx++;
-      idx++;
-    }
-    if (idx >= payload.length) return void 0;
-    const imageBytes = payload.subarray(idx);
-    if (imageBytes.length === 0 || imageBytes.length > 15e5) return void 0;
-    if (!/^image\/(jpeg|jpg|png|webp|gif)$/i.test(mime)) return void 0;
-    return `data:${mime};base64,${uint8ToBase64(imageBytes)}`;
-  }
-  function parseId3v2(buf) {
-    if (buf.length < 10 || buf[0] !== 73 || buf[1] !== 68 || buf[2] !== 51) {
-      return null;
-    }
-    const version = buf[3];
-    if (version !== 3 && version !== 4) return null;
-    const tagSize = (buf[6] & 127) << 21 | (buf[7] & 127) << 14 | (buf[8] & 127) << 7 | buf[9] & 127;
-    const end = Math.min(buf.length, 10 + tagSize);
-    let offset = 10;
-    const tags = {};
-    while (offset + 10 <= end) {
-      const frameId = String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
-      if (!/^[A-Z0-9]{4}$/.test(frameId)) break;
-      const frameSize = version === 4 ? (buf[offset + 4] & 127) << 21 | (buf[offset + 5] & 127) << 14 | (buf[offset + 6] & 127) << 7 | buf[offset + 7] & 127 : buf[offset + 4] << 24 | buf[offset + 5] << 16 | buf[offset + 6] << 8 | buf[offset + 7];
-      offset += 10;
-      if (frameSize <= 0 || offset + frameSize > end) break;
-      const payload = buf.subarray(offset, offset + frameSize);
-      if (frameId === "TIT2" && payload.length > 1) {
-        tags.title = decodeTextFrame(payload.subarray(1), payload[0]);
-      } else if (frameId === "TPE1" && payload.length > 1) {
-        tags.artist = decodeTextFrame(payload.subarray(1), payload[0]);
-      } else if (frameId === "TALB" && payload.length > 1) {
-        tags.album = decodeTextFrame(payload.subarray(1), payload[0]);
-      } else if (frameId === "APIC" && !tags.coverDataUrl) {
-        tags.coverDataUrl = parseApicFrame(payload);
-      }
-      offset += frameSize;
-    }
-    return tags;
-  }
-  function parseId3v1(buf) {
-    if (buf.length < 128) return null;
-    const start = buf.length - 128;
-    if (buf[start] !== 84 || buf[start + 1] !== 65 || buf[start + 2] !== 71) {
-      return null;
-    }
-    const dec = new TextDecoder("latin1");
-    const clean = (s) => s.replace(/\0+$/, "").trim();
-    const title = clean(dec.decode(buf.subarray(start + 3, start + 33)));
-    const artist = clean(dec.decode(buf.subarray(start + 33, start + 63)));
-    const album = clean(dec.decode(buf.subarray(start + 63, start + 93)));
-    return {
-      title: title || void 0,
-      artist: artist || void 0,
-      album: album || void 0
-    };
-  }
-  function parseFlacVorbis(buf) {
-    if (buf.length < 12 || buf[0] !== 102 || buf[1] !== 76 || buf[2] !== 97 || buf[3] !== 67) {
-      return null;
-    }
-    let offset = 4;
-    const tags = {};
-    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    while (offset + 4 <= buf.length) {
-      const header = buf[offset];
-      const isLast = (header & 128) !== 0;
-      const blockType = header & 127;
-      const blockLength = buf[offset + 1] << 16 | buf[offset + 2] << 8 | buf[offset + 3];
-      offset += 4;
-      if (offset + blockLength > buf.length) break;
-      if (blockType === 4) {
-        let pos = offset;
-        if (pos + 4 <= offset + blockLength) {
-          const vendorLen = view.getUint32(pos, true);
-          pos += 4 + vendorLen;
-          if (pos + 4 <= offset + blockLength) {
-            const count = view.getUint32(pos, true);
-            pos += 4;
-            const dec = new TextDecoder("utf-8");
-            for (let i = 0; i < count && pos + 4 <= offset + blockLength; i++) {
-              const len = view.getUint32(pos, true);
-              pos += 4;
-              if (pos + len > offset + blockLength) break;
-              const entry = dec.decode(buf.subarray(pos, pos + len));
-              pos += len;
-              const eq = entry.indexOf("=");
-              if (eq > 0) {
-                const key = entry.slice(0, eq).toUpperCase();
-                const val = entry.slice(eq + 1).trim();
-                if (key === "TITLE" && !tags.title) tags.title = val;
-                else if (key === "ARTIST" && !tags.artist) tags.artist = val;
-                else if (key === "ALBUM" && !tags.album) tags.album = val;
-              }
-            }
-          }
-        }
-      }
-      offset += blockLength;
-      if (isLast) break;
-    }
-    return tags;
-  }
-  function parseAudioTagsFromBuffer(buffer) {
-    const bytes = new Uint8Array(buffer);
-    const id3v2 = parseId3v2(bytes);
-    if (id3v2 && (id3v2.title || id3v2.artist || id3v2.coverDataUrl)) {
-      return id3v2;
-    }
-    const flac = parseFlacVorbis(bytes);
-    if (flac && (flac.title || flac.artist)) {
-      return flac;
-    }
-    const id3v1 = parseId3v1(bytes);
-    if (id3v1 && (id3v1.title || id3v1.artist)) {
-      return id3v1;
-    }
-    return {};
-  }
-  function inferMetaFromFileName(fileName) {
-    const base = fileName.replace(/\.[^.]+$/, "").trim();
-    const dash = base.match(/^(.+?)\s+[-—–]\s+(.+)$/);
-    if (dash) {
-      return { artist: dash[1].trim(), title: dash[2].trim() };
-    }
-    return { artist: "", title: base || "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0442\u0440\u0435\u043A" };
-  }
-
-  // src/liberty-db/parser.ts
-  var SPOTIFY_ID_REGEX = /^[A-Za-z0-9]{22}$/;
-  var SPOTIFY_URI_REGEX = /^spotify:track:([A-Za-z0-9]{22})$/i;
-  var SPOTIFY_URL_REGEX = /^https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-z-]+\/)?track\/([A-Za-z0-9]{22})(?:[/?#].*)?$/i;
-  var YANDEX_ID_REGEX = /^\d{4,14}$/;
-  function parseSpotifyTrackInput(input) {
-    if (!input) return null;
-    const trimmed = input.trim();
-    if (!trimmed) return null;
-    const uriMatch = trimmed.match(SPOTIFY_URI_REGEX);
-    if (uriMatch) {
-      const id = uriMatch[1];
-      if (YANDEX_ID_REGEX.test(id)) return null;
-      return { id, uri: `spotify:track:${id}` };
-    }
-    const urlMatch = trimmed.match(SPOTIFY_URL_REGEX);
-    if (urlMatch) {
-      const id = urlMatch[1];
-      if (YANDEX_ID_REGEX.test(id)) return null;
-      return { id, uri: `spotify:track:${id}` };
-    }
-    if (SPOTIFY_ID_REGEX.test(trimmed) && !/^\d+$/.test(trimmed)) {
-      return { id: trimmed, uri: `spotify:track:${trimmed}` };
-    }
-    return null;
-  }
-  function isYandexTrackId(value) {
-    if (!value) return false;
-    return YANDEX_ID_REGEX.test(value.trim());
-  }
-  function validateHttpsAudioUrl(raw) {
-    if (!raw || !raw.trim()) {
-      return { valid: false, error: "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0440\u044F\u043C\u0443\u044E HTTPS-\u0441\u0441\u044B\u043B\u043A\u0443 \u043D\u0430 \u0430\u0443\u0434\u0438\u043E\u0444\u0430\u0439\u043B." };
-    }
-    const trimmed = raw.trim();
-    let parsed;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      return { valid: false, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442 URL." };
-    }
-    if (parsed.protocol !== "https:") {
-      return { valid: false, error: "\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u044F\u043C\u044B\u0435 \u0441\u0441\u044B\u043B\u043A\u0438 \u043F\u043E \u043F\u0440\u043E\u0442\u043E\u043A\u043E\u043B\u0443 HTTPS." };
-    }
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    if (parsed.username || parsed.password || parsed.port || !host.includes(".") || /(?:^|\.)(?:localhost|local|internal|lan)$/.test(host) || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) {
-      return { valid: false, error: "\u041D\u0443\u0436\u0435\u043D \u043F\u0443\u0431\u043B\u0438\u0447\u043D\u044B\u0439 HTTPS-\u0434\u043E\u043C\u0435\u043D \u0431\u0435\u0437 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 \u0438 \u043D\u0435\u0441\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u043E\u0433\u043E \u043F\u043E\u0440\u0442\u0430." };
-    }
-    if (!parsed.hostname) {
-      return { valid: false, error: "\u0412 URL \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0434\u043E\u043C\u0435\u043D." };
-    }
-    return { valid: true, normalized: parsed.toString() };
-  }
-  function validateCoverUrl(raw) {
-    if (!raw || !raw.trim()) {
-      return { valid: true, normalized: null };
-    }
-    const trimmed = raw.trim();
-    if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
-      return { valid: true, normalized: trimmed };
-    }
-    try {
-      const parsed = new URL(trimmed);
-      if (validateHttpsAudioUrl(trimmed).valid) {
-        return { valid: true, normalized: parsed.toString() };
-      }
-      return { valid: false, normalized: null, error: "\u041E\u0431\u043B\u043E\u0436\u043A\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C HTTPS-\u0441\u0441\u044B\u043B\u043A\u043E\u0439 \u0438\u043B\u0438 data:image." };
-    } catch {
-      return { valid: false, normalized: null, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL \u043E\u0431\u043B\u043E\u0436\u043A\u0438." };
-    }
-  }
-  var VERSION_PATTERNS = [
-    { tag: "remix", regex: /\b(remix|ремикс|rmx|bootleg|vip\s*mix|flip)\b/i },
-    { tag: "live", regex: /\b(live|лайв|концерт|concert|at\s+the)\b/i },
-    { tag: "remaster", regex: /\b(remaster(?:ed)?|ремастер(?:инг)?)\b/i },
-    { tag: "acoustic", regex: /\b(acoustic|акустик[аеи]?|unplugged)\b/i },
-    { tag: "instrumental", regex: /\b(instrumental|инструментал|minus|минус|karaoke|караоке)\b/i },
-    { tag: "slowed", regex: /\b(slowed|reverb|chopped)\b/i },
-    { tag: "sped_up", regex: /\b(sped\s*up|speed\s*up|nightcore)\b/i },
-    { tag: "radio_edit", regex: /\b(radio\s*edit|radio\s*version|edit)\b/i },
-    { tag: "clean", regex: /\b(clean|censored|цензур[а-я]*|без\s*мата)\b/i },
-    { tag: "explicit", regex: /\b(explicit|dirty|uncensored|без\s*цензуры)\b/i }
-  ];
-  function extractVersionTags(title, versionField, explicitFlag) {
-    const combined = `${title || ""} ${versionField || ""}`;
-    const found = /* @__PURE__ */ new Set();
-    for (const { tag, regex } of VERSION_PATTERNS) {
-      if (regex.test(combined)) {
-        found.add(tag);
-      }
-    }
-    if (explicitFlag === true) {
-      found.add("explicit");
-    }
-    return Array.from(found);
-  }
-  function normalizeBaseTitle(title) {
-    return (title || "").toLowerCase().replace(/ё/g, "\u0435").replace(/\((?:feat\.?|ft\.?|при уч\.?|remix|ремикс|live|remaster(?:ed)?|clean|explicit|acoustic|instrumental|radio edit|slowed|sped up)[^)]*\)/gi, " ").replace(/\[(?:feat\.?|ft\.?|remix|ремикс|live|remaster(?:ed)?|clean|explicit|acoustic|instrumental)[^\]]*\]/gi, " ").replace(/\b(?:feat\.?|ft\.?|при уч\.?)\s+.*$/i, " ").replace(/\s*-\s*(?:remix|ремикс|live|remaster(?:ed)?|clean|explicit|acoustic|instrumental|radio edit).*$/i, " ").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
-  }
-  var CYRILLIC_TO_LATIN = {
-    \u0430: "a",
-    \u0431: "b",
-    \u0432: "v",
-    \u0433: "g",
-    \u0434: "d",
-    \u0435: "e",
-    \u0451: "e",
-    \u0436: "zh",
-    \u0437: "z",
-    \u0438: "i",
-    \u0439: "y",
-    \u043A: "k",
-    \u043B: "l",
-    \u043C: "m",
-    \u043D: "n",
-    \u043E: "o",
-    \u043F: "p",
-    \u0440: "r",
-    \u0441: "s",
-    \u0442: "t",
-    \u0443: "u",
-    \u0444: "f",
-    \u0445: "h",
-    \u0446: "ts",
-    \u0447: "ch",
-    \u0448: "sh",
-    \u0449: "shch",
-    \u044A: "",
-    \u044B: "y",
-    \u044C: "",
-    \u044D: "e",
-    \u044E: "yu",
-    \u044F: "ya"
-  };
-  function normalizeArtistCanonical(name) {
-    const lower = (name || "").toLowerCase().replace(/ё/g, "\u0435").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
-    let out = "";
-    for (const ch of lower) {
-      out += CYRILLIC_TO_LATIN[ch] ?? ch;
-    }
-    return out.replace(/\s+/g, " ").trim();
-  }
-  function splitArtists(artistStr) {
-    if (!artistStr) return [];
-    return artistStr.split(/,|&|\bfeat\.?\b|\bft\.?\b|\bпри уч\.?\b|\/|;/i).map((s) => s.trim()).filter(Boolean);
-  }
-  function generateRecordId() {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return `lib_${crypto.randomUUID()}`;
-    }
-    return `lib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  }
-
-  // src/liberty-db/quality.ts
-  var TIER_RANK = {
-    low: 1,
-    standard: 2,
-    high: 3,
-    lossless: 4
-  };
-  var QUALITY_LABELS = {
-    auto: "\u0410\u0432\u0442\u043E (\u043B\u0443\u0447\u0448\u0435\u0435 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0435)",
-    lossless: "Lossless (FLAC / WAV)",
-    high: "\u0412\u044B\u0441\u043E\u043A\u043E\u0435 (320 kbps)",
-    standard: "\u0421\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u043E\u0435 (160\u2013256 kbps)",
-    low: "\u042D\u043A\u043E\u043D\u043E\u043C\u043D\u043E\u0435 (\u2264 128 kbps)"
-  };
-  function inferFormatFromUrl(url) {
-    try {
-      const pathname = new URL(url).pathname.toLowerCase();
-      if (pathname.endsWith(".flac")) return "FLAC";
-      if (pathname.endsWith(".wav")) return "WAV";
-      if (pathname.endsWith(".ogg") || pathname.endsWith(".opus")) return "OGG";
-      if (pathname.endsWith(".m4a") || pathname.endsWith(".aac")) return "M4A";
-      if (pathname.endsWith(".mp3")) return "MP3";
-    } catch {
-    }
-    return "AUDIO";
-  }
-  function inferTier(format, bitrateKbps) {
-    const f = format.toUpperCase();
-    if (f === "FLAC" || f === "WAV" || f === "ALAC") return "lossless";
-    if (bitrateKbps !== null) {
-      if (bitrateKbps >= 256) return "high";
-      if (bitrateKbps >= 160) return "standard";
-      return "low";
-    }
-    return "high";
-  }
-  function formatVariantLabel(v) {
-    const parts = [v.format.toUpperCase()];
-    if (v.bitrateKbps) parts.push(`${v.bitrateKbps} kbps`);
-    if (v.sampleRateHz) parts.push(`${(v.sampleRateHz / 1e3).toFixed(1).replace(/\.0$/, "")} kHz`);
-    if (!v.confirmed && !v.bitrateKbps) parts.push("\u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u044B");
-    return parts.join(" \u2022 ");
-  }
-  function getAvailableSourcesForRecord(record) {
-    if (record.sourceType !== "https_url") {
-      const ext = record.fileName?.split(".").pop()?.toUpperCase() || "LOCAL";
-      const tier = inferTier(ext, null);
-      return [
-        {
-          id: "local_primary",
-          url: "local://file",
-          format: ext,
-          bitrateKbps: null,
-          sampleRateHz: null,
-          qualityTier: tier,
-          confirmed: false,
-          label: `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B (${ext})`
-        }
-      ];
-    }
-    if (Array.isArray(record.sources) && record.sources.length > 0) {
-      return record.sources;
-    }
-    if (record.audioUrl) {
-      const format = inferFormatFromUrl(record.audioUrl);
-      const tier = inferTier(format, null);
-      return [
-        {
-          id: "primary",
-          url: record.audioUrl,
-          format,
-          bitrateKbps: null,
-          sampleRateHz: null,
-          qualityTier: tier,
-          confirmed: false,
-          label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false })
-        }
-      ];
-    }
-    return [];
-  }
-  function selectAudioSourceVariant(sources, preference) {
-    if (sources.length === 0) return null;
-    const sortedDesc = [...sources].sort((a, b) => {
-      const rDiff = TIER_RANK[b.qualityTier] - TIER_RANK[a.qualityTier];
-      if (rDiff !== 0) return rDiff;
-      return (b.bitrateKbps ?? 0) - (a.bitrateKbps ?? 0);
-    });
-    if (preference === "auto") {
-      const best = sortedDesc[0];
-      return {
-        variant: best,
-        requested: preference,
-        exactMatch: true,
-        reason: `\u0410\u0432\u0442\u043E\u0432\u044B\u0431\u043E\u0440: ${best.label}`,
-        availableCount: sources.length
-      };
-    }
-    const exact = sortedDesc.find((s) => s.qualityTier === preference);
-    if (exact) {
-      return {
-        variant: exact,
-        requested: preference,
-        exactMatch: true,
-        reason: `\u0412\u044B\u0431\u0440\u0430\u043D\u043E \u0437\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043D\u043E\u0435 \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u043E: ${exact.label}`,
-        availableCount: sources.length
-      };
-    }
-    const targetRank = TIER_RANK[preference];
-    const lower = sortedDesc.find((s) => TIER_RANK[s.qualityTier] < targetRank);
-    const chosen = lower ?? sortedDesc[sortedDesc.length - 1];
-    const reason = sources.length === 1 ? `\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \xAB${QUALITY_LABELS[preference]}\xBB, \u043D\u043E \u0443 \u0442\u0440\u0435\u043A\u0430 \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u043E\u0434\u0438\u043D \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A: ${chosen.label}` : `\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \xAB${QUALITY_LABELS[preference]}\xBB (\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E) \u2014 \u043F\u0440\u0438\u043C\u0435\u043D\u0451\u043D \u0431\u043B\u0438\u0436\u0430\u0439\u0448\u0438\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442: ${chosen.label}`;
-    return {
-      variant: chosen,
-      requested: preference,
-      exactMatch: false,
-      reason,
-      availableCount: sources.length
-    };
-  }
-
-  // src/liberty-db/media-storage.ts
-  var MEDIA_DB_NAME = "SpotifyLibertyMediaDB";
-  var MEDIA_DB_VERSION = 1;
-  var STORE_HANDLES = "file_handles";
-  var STORE_BLOBS = "audio_blobs";
-  var dbPromise = null;
-  function openMediaDb() {
-    if (!dbPromise) {
-      dbPromise = new Promise((resolve, reject) => {
-        const req = indexedDB.open(MEDIA_DB_NAME, MEDIA_DB_VERSION);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(STORE_HANDLES)) {
-            db.createObjectStore(STORE_HANDLES, { keyPath: "key" });
-          }
-          if (!db.objectStoreNames.contains(STORE_BLOBS)) {
-            db.createObjectStore(STORE_BLOBS, { keyPath: "key" });
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-    return dbPromise;
-  }
-  function makeMediaKey() {
-    return `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  }
-  async function putInStore(storeName, value) {
-    const db = await openMediaDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, "readwrite");
-      tx.objectStore(storeName).put(value);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  }
-  async function getFromStore(storeName, key) {
-    const db = await openMediaDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, "readonly");
-      const req = tx.objectStore(storeName).get(key);
-      req.onsuccess = () => resolve(req.result ?? null);
-      req.onerror = () => reject(req.error);
-    });
-  }
-  async function deleteFromStore(storeName, key) {
-    const db = await openMediaDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, "readwrite");
-      tx.objectStore(storeName).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  }
-  async function readTagsSafe(file) {
-    try {
-      const headSlice = file.slice(0, Math.min(file.size, 512 * 1024));
-      const headBuf = await headSlice.arrayBuffer();
-      const headTags = parseAudioTagsFromBuffer(headBuf);
-      if (headTags.title || headTags.artist || headTags.coverDataUrl) {
-        return headTags;
-      }
-      if (file.size >= 128 && file.size > 512 * 1024) {
-        const tailBuf = await file.slice(file.size - 128).arrayBuffer();
-        return parseAudioTagsFromBuffer(tailBuf);
-      }
-      return headTags;
-    } catch {
-      return {};
-    }
-  }
-  async function pickLocalAudioFile(preferCopyToDb = false) {
-    const win = window;
-    if (!preferCopyToDb && typeof win.showOpenFilePicker === "function") {
-      try {
-        const handles = await win.showOpenFilePicker({
-          multiple: false,
-          types: [
-            {
-              description: "\u0410\u0443\u0434\u0438\u043E\u0444\u0430\u0439\u043B\u044B",
-              accept: {
-                "audio/*": [".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".webm"]
-              }
-            }
-          ]
-        });
-        const handle = handles[0];
-        if (!handle) return null;
-        const file = await handle.getFile();
-        const mediaKey = makeMediaKey();
-        await putInStore(STORE_HANDLES, { key: mediaKey, handle, fileName: file.name });
-        const tags = await readTagsSafe(file);
-        const inferred = inferMetaFromFileName(file.name);
-        return {
-          sourceType: "local_handle",
-          mediaKey,
-          fileName: file.name,
-          mimeType: file.type || "audio/mpeg",
-          title: tags.title || inferred.title,
-          artist: tags.artist || inferred.artist,
-          coverDataUrl: tags.coverDataUrl ?? null
-        };
-      } catch (err) {
-        if (err && typeof err === "object" && err.name === "AbortError") {
-          return null;
-        }
-      }
-    }
-    return new Promise((resolve) => {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.accept = "audio/*,.mp3,.flac,.wav,.ogg,.m4a,.aac,.opus";
-      input.style.display = "none";
-      document.body.appendChild(input);
-      const cleanup = () => {
-        try {
-          input.remove();
-        } catch {
-        }
-      };
-      input.addEventListener("cancel", () => {
-        cleanup();
-        resolve(null);
-      });
-      input.addEventListener("change", async () => {
-        const file = input.files?.[0];
-        cleanup();
-        if (!file) {
-          resolve(null);
-          return;
-        }
-        try {
-          const mediaKey = makeMediaKey();
-          await putInStore(STORE_BLOBS, { key: mediaKey, blob: file, fileName: file.name });
-          const tags = await readTagsSafe(file);
-          const inferred = inferMetaFromFileName(file.name);
-          resolve({
-            sourceType: "local_blob",
-            mediaKey,
-            fileName: file.name,
-            mimeType: file.type || "audio/mpeg",
-            title: tags.title || inferred.title,
-            artist: tags.artist || inferred.artist,
-            coverDataUrl: tags.coverDataUrl ?? null
-          });
-        } catch {
-          resolve(null);
-        }
-      });
-      input.click();
-    });
-  }
-  async function deleteStoredMedia(mediaKey, sourceType) {
-    if (!mediaKey) return;
-    try {
-      if (sourceType === "local_handle") {
-        await deleteFromStore(STORE_HANDLES, mediaKey);
-      } else if (sourceType === "local_blob") {
-        await deleteFromStore(STORE_BLOBS, mediaKey);
-      }
-    } catch {
-    }
-  }
-  function buildMirrorFallbackUrls(url) {
-    try {
-      const parsed = new URL(url);
-      if (parsed.hostname === "huggingface.co" && !parsed.search && !parsed.hash && /^\/datasets\/naloz\/YMliberty\/resolve\/main\/tracks\/\d+\.mp3$/.test(parsed.pathname)) {
-        const mirror = new URL(url);
-        mirror.hostname = "hf-mirror.com";
-        return [mirror.toString()];
-      }
-    } catch {
-    }
-    return [];
-  }
-  async function resolveRecordToAudioUrl(record, allowPermissionPrompt = false, qualityPreference = "auto") {
-    const effectivePref = record.preferredQuality ?? qualityPreference;
-    const available = getAvailableSourcesForRecord(record);
-    const selectedQuality = selectAudioSourceVariant(available, effectivePref);
-    if (record.sourceType === "https_url") {
-      const chosenUrl = selectedQuality?.variant.url ?? record.audioUrl;
-      const check = validateHttpsAudioUrl(chosenUrl);
-      if (!check.valid || !check.normalized) {
-        throw new Error(check.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F HTTPS-\u0441\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0430\u0443\u0434\u0438\u043E.");
-      }
-      return {
-        url: check.normalized,
-        fallbackUrls: buildMirrorFallbackUrls(check.normalized),
-        selectedQuality,
-        revoke: () => {
-        }
-      };
-    }
-    if (!record.mediaKey) {
-      throw new Error("\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \u043D\u0435 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u044D\u0442\u043E\u0439 \u0437\u0430\u043F\u0438\u0441\u0438. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
-    }
-    if (record.sourceType === "local_handle") {
-      const entry2 = await getFromStore(
-        STORE_HANDLES,
-        record.mediaKey
-      );
-      if (!entry2?.handle) {
-        throw new Error("\u0421\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0432 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
-      }
-      const handleWithPerm = entry2.handle;
-      if (typeof handleWithPerm.queryPermission === "function") {
-        const state = await handleWithPerm.queryPermission({ mode: "read" });
-        if (state !== "granted") {
-          if (allowPermissionPrompt && typeof handleWithPerm.requestPermission === "function") {
-            const reqState = await handleWithPerm.requestPermission({ mode: "read" });
-            if (reqState !== "granted") {
-              throw new Error("\u041D\u0435\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043D\u0430 \u0447\u0442\u0435\u043D\u0438\u0435 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0433\u043E \u0444\u0430\u0439\u043B\u0430. \u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u0437\u0430\u043F\u0438\u0441\u044C \u0438 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
-            }
-          } else {
-            throw new Error(
-              "\u041F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430 Spotify \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F \u043A \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u043C\u0443 \u0444\u0430\u0439\u043B\u0443 (\u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C\xBB \u0438\u043B\u0438 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E)."
-            );
-          }
-        }
-      }
-      let file;
-      try {
-        file = await entry2.handle.getFile();
-      } catch (err) {
-        const name = err && typeof err === "object" ? err.name : "";
-        if (name === "NotFoundError") {
-          throw new Error(
-            `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \xAB${record.fileName || entry2.fileName || "\u0430\u0443\u0434\u0438\u043E"}\xBB \u0431\u044B\u043B \u0443\u0434\u0430\u043B\u0451\u043D \u0438\u043B\u0438 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0451\u043D.`
-          );
-        }
-        throw new Error(
-          `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \xAB${record.fileName || entry2.fileName || "\u0430\u0443\u0434\u0438\u043E"}\xBB: ${String(err)}`
-        );
-      }
-      const blobUrl2 = URL.createObjectURL(file);
-      return {
-        url: blobUrl2,
-        selectedQuality,
-        revoke: () => URL.revokeObjectURL(blobUrl2)
-      };
-    }
-    const entry = await getFromStore(STORE_BLOBS, record.mediaKey);
-    if (!entry?.blob) {
-      throw new Error("\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0430\u0443\u0434\u0438\u043E\u0444\u0430\u0439\u043B\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430 \u0432 \u0431\u0430\u0437\u0435. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
-    }
-    const blobUrl = URL.createObjectURL(entry.blob);
-    return {
-      url: blobUrl,
-      selectedQuality,
-      revoke: () => URL.revokeObjectURL(blobUrl)
-    };
-  }
-  async function checkRecordSource(record) {
-    if (record.sourceType === "https_url") {
-      const check = validateHttpsAudioUrl(record.audioUrl);
-      if (!check.valid || !check.normalized) {
-        return { ok: false, message: check.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL." };
-      }
-      const candidates = [check.normalized, ...buildMirrorFallbackUrls(check.normalized)];
-      for (let i = 0; i < candidates.length; i++) {
-        const candidateUrl = candidates[i];
-        const probe = await new Promise((resolve) => {
-          const audio = new Audio();
-          audio.preload = "metadata";
-          let settled = false;
-          const done = (res) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            audio.src = "";
-            resolve(res);
-          };
-          const timer = setTimeout(() => {
-            done({ ok: false, message: "\u041F\u0440\u0435\u0432\u044B\u0448\u0435\u043D\u043E \u0432\u0440\u0435\u043C\u044F \u043E\u0436\u0438\u0434\u0430\u043D\u0438\u044F \u043E\u0442\u0432\u0435\u0442\u0430 \u043E\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 (\u0442\u0430\u0439\u043C\u0430\u0443\u0442 5 \u0441)." });
-          }, 5e3);
-          audio.addEventListener("loadedmetadata", () => {
-            const dur = Number.isFinite(audio.duration) ? ` (${Math.round(audio.duration)} \u0441)` : "";
-            const viaMirror = i > 0 ? " \u0447\u0435\u0440\u0435\u0437 \u0437\u0435\u0440\u043A\u0430\u043B\u043E hf-mirror.com" : "";
-            done({ ok: true, message: `\u0418\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D${viaMirror}${dur}.` });
-          });
-          audio.addEventListener("error", () => {
-            done({ ok: false, message: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0430\u0443\u0434\u0438\u043E \u043F\u043E \u0443\u043A\u0430\u0437\u0430\u043D\u043D\u043E\u043C\u0443 URL (\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0438\u043B\u0438 \u043D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442)." });
-          });
-          audio.src = candidateUrl;
-        });
-        if (probe.ok) return probe;
-        if (i === candidates.length - 1) return probe;
-      }
-    }
-    try {
-      const resolved = await resolveRecordToAudioUrl(record, true);
-      resolved.revoke();
-      return { ok: true, message: `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \xAB${record.fileName || "\u0430\u0443\u0434\u0438\u043E"}\xBB \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D.` };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        message: msg,
-        needsPermission: msg.includes("\u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u044F") || msg.includes("\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F")
-      };
-    }
-  }
-
   // liberty-db/censored-hashes.json
   var censored_hashes_default = [];
 
@@ -34219,6 +33464,777 @@
   function isCensoredReplacement(id) {
     const hash = getCatalogTrack(id)?.hash;
     return !!hash && censored.has(hash);
+  }
+
+  // src/liberty-db/playback-alternatives.ts
+  var originals = {
+    "6xtySd0yC4119HzcGDpDX7": {
+      original: "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/63607783.mp3",
+      alternate: "https://raw.githubusercontent.com/fcensor-data/FkCensorData_01/refs/heads/main/tracks/63607783",
+      sha256: "5127775f1f839d9b2e92bce181843405ff6b303aa88cdfe3ca162939ac7362b1"
+    }
+  };
+  function getPlaybackAlternative(id, url) {
+    if (!id || !Object.hasOwn(originals, id)) return null;
+    const entry = originals[id];
+    if (entry.original !== url || getCatalogTrack(id)?.hash !== entry.sha256) return null;
+    return entry.alternate;
+  }
+
+  // src/liberty-db/audio-tags.ts
+  function decodeTextFrame(bytes, encoding) {
+    if (bytes.length === 0) return "";
+    try {
+      if (encoding === 0) {
+        let end = bytes.length;
+        while (end > 0 && bytes[end - 1] === 0) end--;
+        return new TextDecoder("latin1").decode(bytes.subarray(0, end)).trim();
+      }
+      if (encoding === 1) {
+        let end = bytes.length;
+        while (end > 1 && bytes[end - 1] === 0 && bytes[end - 2] === 0) end -= 2;
+        const sliced = bytes.subarray(0, end);
+        if (sliced.length >= 2 && sliced[0] === 254 && sliced[1] === 255) {
+          return new TextDecoder("utf-16be").decode(sliced.subarray(2)).trim();
+        }
+        const start = sliced.length >= 2 && sliced[0] === 255 && sliced[1] === 254 ? 2 : 0;
+        return new TextDecoder("utf-16le").decode(sliced.subarray(start)).trim();
+      }
+      if (encoding === 2) {
+        return new TextDecoder("utf-16be").decode(bytes).replace(/\0+$/, "").trim();
+      }
+      return new TextDecoder("utf-8").decode(bytes).replace(/\0+$/, "").trim();
+    } catch {
+      return "";
+    }
+  }
+  function uint8ToBase64(bytes) {
+    let binary = "";
+    const chunk = 32768;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+  function parseApicFrame(payload) {
+    if (payload.length < 10) return void 0;
+    const encoding = payload[0];
+    let idx = 1;
+    while (idx < payload.length && payload[idx] !== 0) idx++;
+    const mime = new TextDecoder("latin1").decode(payload.subarray(1, idx)).trim() || "image/jpeg";
+    idx++;
+    if (idx >= payload.length) return void 0;
+    idx++;
+    if (encoding === 1 || encoding === 2) {
+      while (idx + 1 < payload.length && !(payload[idx] === 0 && payload[idx + 1] === 0)) {
+        idx += 2;
+      }
+      idx += 2;
+    } else {
+      while (idx < payload.length && payload[idx] !== 0) idx++;
+      idx++;
+    }
+    if (idx >= payload.length) return void 0;
+    const imageBytes = payload.subarray(idx);
+    if (imageBytes.length === 0 || imageBytes.length > 15e5) return void 0;
+    if (!/^image\/(jpeg|jpg|png|webp|gif)$/i.test(mime)) return void 0;
+    return `data:${mime};base64,${uint8ToBase64(imageBytes)}`;
+  }
+  function parseId3v2(buf) {
+    if (buf.length < 10 || buf[0] !== 73 || buf[1] !== 68 || buf[2] !== 51) {
+      return null;
+    }
+    const version = buf[3];
+    if (version !== 3 && version !== 4) return null;
+    const tagSize = (buf[6] & 127) << 21 | (buf[7] & 127) << 14 | (buf[8] & 127) << 7 | buf[9] & 127;
+    const end = Math.min(buf.length, 10 + tagSize);
+    let offset = 10;
+    const tags = {};
+    while (offset + 10 <= end) {
+      const frameId = String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
+      if (!/^[A-Z0-9]{4}$/.test(frameId)) break;
+      const frameSize = version === 4 ? (buf[offset + 4] & 127) << 21 | (buf[offset + 5] & 127) << 14 | (buf[offset + 6] & 127) << 7 | buf[offset + 7] & 127 : buf[offset + 4] << 24 | buf[offset + 5] << 16 | buf[offset + 6] << 8 | buf[offset + 7];
+      offset += 10;
+      if (frameSize <= 0 || offset + frameSize > end) break;
+      const payload = buf.subarray(offset, offset + frameSize);
+      if (frameId === "TIT2" && payload.length > 1) {
+        tags.title = decodeTextFrame(payload.subarray(1), payload[0]);
+      } else if (frameId === "TPE1" && payload.length > 1) {
+        tags.artist = decodeTextFrame(payload.subarray(1), payload[0]);
+      } else if (frameId === "TALB" && payload.length > 1) {
+        tags.album = decodeTextFrame(payload.subarray(1), payload[0]);
+      } else if (frameId === "APIC" && !tags.coverDataUrl) {
+        tags.coverDataUrl = parseApicFrame(payload);
+      }
+      offset += frameSize;
+    }
+    return tags;
+  }
+  function parseId3v1(buf) {
+    if (buf.length < 128) return null;
+    const start = buf.length - 128;
+    if (buf[start] !== 84 || buf[start + 1] !== 65 || buf[start + 2] !== 71) {
+      return null;
+    }
+    const dec = new TextDecoder("latin1");
+    const clean = (s) => s.replace(/\0+$/, "").trim();
+    const title = clean(dec.decode(buf.subarray(start + 3, start + 33)));
+    const artist = clean(dec.decode(buf.subarray(start + 33, start + 63)));
+    const album = clean(dec.decode(buf.subarray(start + 63, start + 93)));
+    return {
+      title: title || void 0,
+      artist: artist || void 0,
+      album: album || void 0
+    };
+  }
+  function parseFlacVorbis(buf) {
+    if (buf.length < 12 || buf[0] !== 102 || buf[1] !== 76 || buf[2] !== 97 || buf[3] !== 67) {
+      return null;
+    }
+    let offset = 4;
+    const tags = {};
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    while (offset + 4 <= buf.length) {
+      const header = buf[offset];
+      const isLast = (header & 128) !== 0;
+      const blockType = header & 127;
+      const blockLength = buf[offset + 1] << 16 | buf[offset + 2] << 8 | buf[offset + 3];
+      offset += 4;
+      if (offset + blockLength > buf.length) break;
+      if (blockType === 4) {
+        let pos = offset;
+        if (pos + 4 <= offset + blockLength) {
+          const vendorLen = view.getUint32(pos, true);
+          pos += 4 + vendorLen;
+          if (pos + 4 <= offset + blockLength) {
+            const count = view.getUint32(pos, true);
+            pos += 4;
+            const dec = new TextDecoder("utf-8");
+            for (let i = 0; i < count && pos + 4 <= offset + blockLength; i++) {
+              const len = view.getUint32(pos, true);
+              pos += 4;
+              if (pos + len > offset + blockLength) break;
+              const entry = dec.decode(buf.subarray(pos, pos + len));
+              pos += len;
+              const eq = entry.indexOf("=");
+              if (eq > 0) {
+                const key = entry.slice(0, eq).toUpperCase();
+                const val = entry.slice(eq + 1).trim();
+                if (key === "TITLE" && !tags.title) tags.title = val;
+                else if (key === "ARTIST" && !tags.artist) tags.artist = val;
+                else if (key === "ALBUM" && !tags.album) tags.album = val;
+              }
+            }
+          }
+        }
+      }
+      offset += blockLength;
+      if (isLast) break;
+    }
+    return tags;
+  }
+  function parseAudioTagsFromBuffer(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const id3v2 = parseId3v2(bytes);
+    if (id3v2 && (id3v2.title || id3v2.artist || id3v2.coverDataUrl)) {
+      return id3v2;
+    }
+    const flac = parseFlacVorbis(bytes);
+    if (flac && (flac.title || flac.artist)) {
+      return flac;
+    }
+    const id3v1 = parseId3v1(bytes);
+    if (id3v1 && (id3v1.title || id3v1.artist)) {
+      return id3v1;
+    }
+    return {};
+  }
+  function inferMetaFromFileName(fileName) {
+    const base = fileName.replace(/\.[^.]+$/, "").trim();
+    const dash = base.match(/^(.+?)\s+[-—–]\s+(.+)$/);
+    if (dash) {
+      return { artist: dash[1].trim(), title: dash[2].trim() };
+    }
+    return { artist: "", title: base || "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0442\u0440\u0435\u043A" };
+  }
+
+  // src/liberty-db/parser.ts
+  var SPOTIFY_ID_REGEX = /^[A-Za-z0-9]{22}$/;
+  var SPOTIFY_URI_REGEX = /^spotify:track:([A-Za-z0-9]{22})$/i;
+  var SPOTIFY_URL_REGEX = /^https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-z-]+\/)?track\/([A-Za-z0-9]{22})(?:[/?#].*)?$/i;
+  var YANDEX_ID_REGEX = /^\d{4,14}$/;
+  function parseSpotifyTrackInput(input) {
+    if (!input) return null;
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    const uriMatch = trimmed.match(SPOTIFY_URI_REGEX);
+    if (uriMatch) {
+      const id = uriMatch[1];
+      if (YANDEX_ID_REGEX.test(id)) return null;
+      return { id, uri: `spotify:track:${id}` };
+    }
+    const urlMatch = trimmed.match(SPOTIFY_URL_REGEX);
+    if (urlMatch) {
+      const id = urlMatch[1];
+      if (YANDEX_ID_REGEX.test(id)) return null;
+      return { id, uri: `spotify:track:${id}` };
+    }
+    if (SPOTIFY_ID_REGEX.test(trimmed) && !/^\d+$/.test(trimmed)) {
+      return { id: trimmed, uri: `spotify:track:${trimmed}` };
+    }
+    return null;
+  }
+  function isYandexTrackId(value) {
+    if (!value) return false;
+    return YANDEX_ID_REGEX.test(value.trim());
+  }
+  function validateHttpsAudioUrl(raw) {
+    if (!raw || !raw.trim()) {
+      return { valid: false, error: "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0440\u044F\u043C\u0443\u044E HTTPS-\u0441\u0441\u044B\u043B\u043A\u0443 \u043D\u0430 \u0430\u0443\u0434\u0438\u043E\u0444\u0430\u0439\u043B." };
+    }
+    const trimmed = raw.trim();
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { valid: false, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442 URL." };
+    }
+    if (parsed.protocol !== "https:") {
+      return { valid: false, error: "\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u044F\u043C\u044B\u0435 \u0441\u0441\u044B\u043B\u043A\u0438 \u043F\u043E \u043F\u0440\u043E\u0442\u043E\u043A\u043E\u043B\u0443 HTTPS." };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (parsed.username || parsed.password || parsed.port || !host.includes(".") || /(?:^|\.)(?:localhost|local|internal|lan)$/.test(host) || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) {
+      return { valid: false, error: "\u041D\u0443\u0436\u0435\u043D \u043F\u0443\u0431\u043B\u0438\u0447\u043D\u044B\u0439 HTTPS-\u0434\u043E\u043C\u0435\u043D \u0431\u0435\u0437 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 \u0438 \u043D\u0435\u0441\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u043E\u0433\u043E \u043F\u043E\u0440\u0442\u0430." };
+    }
+    if (!parsed.hostname) {
+      return { valid: false, error: "\u0412 URL \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0434\u043E\u043C\u0435\u043D." };
+    }
+    return { valid: true, normalized: parsed.toString() };
+  }
+  function validateCoverUrl(raw) {
+    if (!raw || !raw.trim()) {
+      return { valid: true, normalized: null };
+    }
+    const trimmed = raw.trim();
+    if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+      return { valid: true, normalized: trimmed };
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (validateHttpsAudioUrl(trimmed).valid) {
+        return { valid: true, normalized: parsed.toString() };
+      }
+      return { valid: false, normalized: null, error: "\u041E\u0431\u043B\u043E\u0436\u043A\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C HTTPS-\u0441\u0441\u044B\u043B\u043A\u043E\u0439 \u0438\u043B\u0438 data:image." };
+    } catch {
+      return { valid: false, normalized: null, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL \u043E\u0431\u043B\u043E\u0436\u043A\u0438." };
+    }
+  }
+  var VERSION_PATTERNS = [
+    { tag: "remix", regex: /\b(remix|ремикс|rmx|bootleg|vip\s*mix|flip)\b/i },
+    { tag: "live", regex: /\b(live|лайв|концерт|concert|at\s+the)\b/i },
+    { tag: "remaster", regex: /\b(remaster(?:ed)?|ремастер(?:инг)?)\b/i },
+    { tag: "acoustic", regex: /\b(acoustic|акустик[аеи]?|unplugged)\b/i },
+    { tag: "instrumental", regex: /\b(instrumental|инструментал|minus|минус|karaoke|караоке)\b/i },
+    { tag: "slowed", regex: /\b(slowed|reverb|chopped)\b/i },
+    { tag: "sped_up", regex: /\b(sped\s*up|speed\s*up|nightcore)\b/i },
+    { tag: "radio_edit", regex: /\b(radio\s*edit|radio\s*version|edit)\b/i },
+    { tag: "clean", regex: /\b(clean|censored|цензур[а-я]*|без\s*мата)\b/i },
+    { tag: "explicit", regex: /\b(explicit|dirty|uncensored|без\s*цензуры)\b/i }
+  ];
+  function extractVersionTags(title, versionField, explicitFlag) {
+    const combined = `${title || ""} ${versionField || ""}`;
+    const found = /* @__PURE__ */ new Set();
+    for (const { tag, regex } of VERSION_PATTERNS) {
+      if (regex.test(combined)) {
+        found.add(tag);
+      }
+    }
+    if (explicitFlag === true) {
+      found.add("explicit");
+    }
+    return Array.from(found);
+  }
+  function normalizeBaseTitle(title) {
+    return (title || "").toLowerCase().replace(/ё/g, "\u0435").replace(/\((?:feat\.?|ft\.?|при уч\.?|remix|ремикс|live|remaster(?:ed)?|clean|explicit|acoustic|instrumental|radio edit|slowed|sped up)[^)]*\)/gi, " ").replace(/\[(?:feat\.?|ft\.?|remix|ремикс|live|remaster(?:ed)?|clean|explicit|acoustic|instrumental)[^\]]*\]/gi, " ").replace(/\b(?:feat\.?|ft\.?|при уч\.?)\s+.*$/i, " ").replace(/\s*-\s*(?:remix|ремикс|live|remaster(?:ed)?|clean|explicit|acoustic|instrumental|radio edit).*$/i, " ").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
+  }
+  var CYRILLIC_TO_LATIN = {
+    \u0430: "a",
+    \u0431: "b",
+    \u0432: "v",
+    \u0433: "g",
+    \u0434: "d",
+    \u0435: "e",
+    \u0451: "e",
+    \u0436: "zh",
+    \u0437: "z",
+    \u0438: "i",
+    \u0439: "y",
+    \u043A: "k",
+    \u043B: "l",
+    \u043C: "m",
+    \u043D: "n",
+    \u043E: "o",
+    \u043F: "p",
+    \u0440: "r",
+    \u0441: "s",
+    \u0442: "t",
+    \u0443: "u",
+    \u0444: "f",
+    \u0445: "h",
+    \u0446: "ts",
+    \u0447: "ch",
+    \u0448: "sh",
+    \u0449: "shch",
+    \u044A: "",
+    \u044B: "y",
+    \u044C: "",
+    \u044D: "e",
+    \u044E: "yu",
+    \u044F: "ya"
+  };
+  function normalizeArtistCanonical(name) {
+    const lower = (name || "").toLowerCase().replace(/ё/g, "\u0435").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
+    let out = "";
+    for (const ch of lower) {
+      out += CYRILLIC_TO_LATIN[ch] ?? ch;
+    }
+    return out.replace(/\s+/g, " ").trim();
+  }
+  function splitArtists(artistStr) {
+    if (!artistStr) return [];
+    return artistStr.split(/,|&|\bfeat\.?\b|\bft\.?\b|\bпри уч\.?\b|\/|;/i).map((s) => s.trim()).filter(Boolean);
+  }
+  function generateRecordId() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `lib_${crypto.randomUUID()}`;
+    }
+    return `lib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  // src/liberty-db/quality.ts
+  var TIER_RANK = {
+    low: 1,
+    standard: 2,
+    high: 3,
+    lossless: 4
+  };
+  var QUALITY_LABELS = {
+    auto: "\u0410\u0432\u0442\u043E (\u043B\u0443\u0447\u0448\u0435\u0435 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0435)",
+    lossless: "Lossless (FLAC / WAV)",
+    high: "\u0412\u044B\u0441\u043E\u043A\u043E\u0435 (320 kbps)",
+    standard: "\u0421\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u043E\u0435 (160\u2013256 kbps)",
+    low: "\u042D\u043A\u043E\u043D\u043E\u043C\u043D\u043E\u0435 (\u2264 128 kbps)"
+  };
+  function inferFormatFromUrl(url) {
+    try {
+      const pathname = new URL(url).pathname.toLowerCase();
+      if (pathname.endsWith(".flac")) return "FLAC";
+      if (pathname.endsWith(".wav")) return "WAV";
+      if (pathname.endsWith(".ogg") || pathname.endsWith(".opus")) return "OGG";
+      if (pathname.endsWith(".m4a") || pathname.endsWith(".aac")) return "M4A";
+      if (pathname.endsWith(".mp3")) return "MP3";
+    } catch {
+    }
+    return "AUDIO";
+  }
+  function inferTier(format, bitrateKbps) {
+    const f = format.toUpperCase();
+    if (f === "FLAC" || f === "WAV" || f === "ALAC") return "lossless";
+    if (bitrateKbps !== null) {
+      if (bitrateKbps >= 256) return "high";
+      if (bitrateKbps >= 160) return "standard";
+      return "low";
+    }
+    return "high";
+  }
+  function formatVariantLabel(v) {
+    const parts = [v.format.toUpperCase()];
+    if (v.bitrateKbps) parts.push(`${v.bitrateKbps} kbps`);
+    if (v.sampleRateHz) parts.push(`${(v.sampleRateHz / 1e3).toFixed(1).replace(/\.0$/, "")} kHz`);
+    if (!v.confirmed && !v.bitrateKbps) parts.push("\u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u044B");
+    return parts.join(" \u2022 ");
+  }
+  function getAvailableSourcesForRecord(record) {
+    if (record.sourceType !== "https_url") {
+      const ext = record.fileName?.split(".").pop()?.toUpperCase() || "LOCAL";
+      const tier = inferTier(ext, null);
+      return [
+        {
+          id: "local_primary",
+          url: "local://file",
+          format: ext,
+          bitrateKbps: null,
+          sampleRateHz: null,
+          qualityTier: tier,
+          confirmed: false,
+          label: `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B (${ext})`
+        }
+      ];
+    }
+    if (Array.isArray(record.sources) && record.sources.length > 0) {
+      return record.sources;
+    }
+    if (record.audioUrl) {
+      const format = inferFormatFromUrl(record.audioUrl);
+      const tier = inferTier(format, null);
+      return [
+        {
+          id: "primary",
+          url: record.audioUrl,
+          format,
+          bitrateKbps: null,
+          sampleRateHz: null,
+          qualityTier: tier,
+          confirmed: false,
+          label: formatVariantLabel({ format, bitrateKbps: null, sampleRateHz: null, confirmed: false })
+        }
+      ];
+    }
+    return [];
+  }
+  function selectAudioSourceVariant(sources, preference) {
+    if (sources.length === 0) return null;
+    const sortedDesc = [...sources].sort((a, b) => {
+      const rDiff = TIER_RANK[b.qualityTier] - TIER_RANK[a.qualityTier];
+      if (rDiff !== 0) return rDiff;
+      return (b.bitrateKbps ?? 0) - (a.bitrateKbps ?? 0);
+    });
+    if (preference === "auto") {
+      const best = sortedDesc[0];
+      return {
+        variant: best,
+        requested: preference,
+        exactMatch: true,
+        reason: `\u0410\u0432\u0442\u043E\u0432\u044B\u0431\u043E\u0440: ${best.label}`,
+        availableCount: sources.length
+      };
+    }
+    const exact = sortedDesc.find((s) => s.qualityTier === preference);
+    if (exact) {
+      return {
+        variant: exact,
+        requested: preference,
+        exactMatch: true,
+        reason: `\u0412\u044B\u0431\u0440\u0430\u043D\u043E \u0437\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043D\u043E\u0435 \u043A\u0430\u0447\u0435\u0441\u0442\u0432\u043E: ${exact.label}`,
+        availableCount: sources.length
+      };
+    }
+    const targetRank = TIER_RANK[preference];
+    const lower = sortedDesc.find((s) => TIER_RANK[s.qualityTier] < targetRank);
+    const chosen = lower ?? sortedDesc[sortedDesc.length - 1];
+    const reason = sources.length === 1 ? `\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \xAB${QUALITY_LABELS[preference]}\xBB, \u043D\u043E \u0443 \u0442\u0440\u0435\u043A\u0430 \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u043E\u0434\u0438\u043D \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A: ${chosen.label}` : `\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \xAB${QUALITY_LABELS[preference]}\xBB (\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E) \u2014 \u043F\u0440\u0438\u043C\u0435\u043D\u0451\u043D \u0431\u043B\u0438\u0436\u0430\u0439\u0448\u0438\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442: ${chosen.label}`;
+    return {
+      variant: chosen,
+      requested: preference,
+      exactMatch: false,
+      reason,
+      availableCount: sources.length
+    };
+  }
+
+  // src/liberty-db/media-storage.ts
+  var MEDIA_DB_NAME = "SpotifyLibertyMediaDB";
+  var MEDIA_DB_VERSION = 1;
+  var STORE_HANDLES = "file_handles";
+  var STORE_BLOBS = "audio_blobs";
+  var dbPromise = null;
+  function openMediaDb() {
+    if (!dbPromise) {
+      dbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(MEDIA_DB_NAME, MEDIA_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_HANDLES)) {
+            db.createObjectStore(STORE_HANDLES, { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains(STORE_BLOBS)) {
+            db.createObjectStore(STORE_BLOBS, { keyPath: "key" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    return dbPromise;
+  }
+  function makeMediaKey() {
+    return `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  async function putInStore(storeName, value) {
+    const db = await openMediaDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  async function getFromStore(storeName, key) {
+    const db = await openMediaDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readonly");
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function deleteFromStore(storeName, key) {
+    const db = await openMediaDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  async function readTagsSafe(file) {
+    try {
+      const headSlice = file.slice(0, Math.min(file.size, 512 * 1024));
+      const headBuf = await headSlice.arrayBuffer();
+      const headTags = parseAudioTagsFromBuffer(headBuf);
+      if (headTags.title || headTags.artist || headTags.coverDataUrl) {
+        return headTags;
+      }
+      if (file.size >= 128 && file.size > 512 * 1024) {
+        const tailBuf = await file.slice(file.size - 128).arrayBuffer();
+        return parseAudioTagsFromBuffer(tailBuf);
+      }
+      return headTags;
+    } catch {
+      return {};
+    }
+  }
+  async function pickLocalAudioFile(preferCopyToDb = false) {
+    const win = window;
+    if (!preferCopyToDb && typeof win.showOpenFilePicker === "function") {
+      try {
+        const handles = await win.showOpenFilePicker({
+          multiple: false,
+          types: [
+            {
+              description: "\u0410\u0443\u0434\u0438\u043E\u0444\u0430\u0439\u043B\u044B",
+              accept: {
+                "audio/*": [".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".webm"]
+              }
+            }
+          ]
+        });
+        const handle = handles[0];
+        if (!handle) return null;
+        const file = await handle.getFile();
+        const mediaKey = makeMediaKey();
+        await putInStore(STORE_HANDLES, { key: mediaKey, handle, fileName: file.name });
+        const tags = await readTagsSafe(file);
+        const inferred = inferMetaFromFileName(file.name);
+        return {
+          sourceType: "local_handle",
+          mediaKey,
+          fileName: file.name,
+          mimeType: file.type || "audio/mpeg",
+          title: tags.title || inferred.title,
+          artist: tags.artist || inferred.artist,
+          coverDataUrl: tags.coverDataUrl ?? null
+        };
+      } catch (err) {
+        if (err && typeof err === "object" && err.name === "AbortError") {
+          return null;
+        }
+      }
+    }
+    return new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "audio/*,.mp3,.flac,.wav,.ogg,.m4a,.aac,.opus";
+      input.style.display = "none";
+      document.body.appendChild(input);
+      const cleanup = () => {
+        try {
+          input.remove();
+        } catch {
+        }
+      };
+      input.addEventListener("cancel", () => {
+        cleanup();
+        resolve(null);
+      });
+      input.addEventListener("change", async () => {
+        const file = input.files?.[0];
+        cleanup();
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        try {
+          const mediaKey = makeMediaKey();
+          await putInStore(STORE_BLOBS, { key: mediaKey, blob: file, fileName: file.name });
+          const tags = await readTagsSafe(file);
+          const inferred = inferMetaFromFileName(file.name);
+          resolve({
+            sourceType: "local_blob",
+            mediaKey,
+            fileName: file.name,
+            mimeType: file.type || "audio/mpeg",
+            title: tags.title || inferred.title,
+            artist: tags.artist || inferred.artist,
+            coverDataUrl: tags.coverDataUrl ?? null
+          });
+        } catch {
+          resolve(null);
+        }
+      });
+      input.click();
+    });
+  }
+  async function deleteStoredMedia(mediaKey, sourceType) {
+    if (!mediaKey) return;
+    try {
+      if (sourceType === "local_handle") {
+        await deleteFromStore(STORE_HANDLES, mediaKey);
+      } else if (sourceType === "local_blob") {
+        await deleteFromStore(STORE_BLOBS, mediaKey);
+      }
+    } catch {
+    }
+  }
+  function buildMirrorFallbackUrls(url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname === "huggingface.co" && !parsed.search && !parsed.hash && /^\/datasets\/naloz\/YMliberty\/resolve\/main\/tracks\/\d+\.mp3$/.test(parsed.pathname)) {
+        const mirror = new URL(url);
+        mirror.hostname = "hf-mirror.com";
+        return [mirror.toString()];
+      }
+    } catch {
+    }
+    return [];
+  }
+  async function resolveRecordToAudioUrl(record, allowPermissionPrompt = false, qualityPreference = "auto") {
+    const effectivePref = record.preferredQuality ?? qualityPreference;
+    const available = getAvailableSourcesForRecord(record);
+    const selectedQuality = selectAudioSourceVariant(available, effectivePref);
+    if (record.sourceType === "https_url") {
+      const chosenUrl = selectedQuality?.variant.url ?? record.audioUrl;
+      const check = validateHttpsAudioUrl(chosenUrl);
+      if (!check.valid || !check.normalized) {
+        throw new Error(check.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F HTTPS-\u0441\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u0430\u0443\u0434\u0438\u043E.");
+      }
+      const alternate = getPlaybackAlternative(record.spotifyTrackId, check.normalized);
+      return {
+        url: alternate ?? check.normalized,
+        fallbackUrls: alternate ? [check.normalized, ...buildMirrorFallbackUrls(check.normalized)] : buildMirrorFallbackUrls(check.normalized),
+        selectedQuality,
+        revoke: () => {
+        }
+      };
+    }
+    if (!record.mediaKey) {
+      throw new Error("\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \u043D\u0435 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u044D\u0442\u043E\u0439 \u0437\u0430\u043F\u0438\u0441\u0438. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
+    }
+    if (record.sourceType === "local_handle") {
+      const entry2 = await getFromStore(
+        STORE_HANDLES,
+        record.mediaKey
+      );
+      if (!entry2?.handle) {
+        throw new Error("\u0421\u0441\u044B\u043B\u043A\u0430 \u043D\u0430 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0432 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
+      }
+      const handleWithPerm = entry2.handle;
+      if (typeof handleWithPerm.queryPermission === "function") {
+        const state = await handleWithPerm.queryPermission({ mode: "read" });
+        if (state !== "granted") {
+          if (allowPermissionPrompt && typeof handleWithPerm.requestPermission === "function") {
+            const reqState = await handleWithPerm.requestPermission({ mode: "read" });
+            if (reqState !== "granted") {
+              throw new Error("\u041D\u0435\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043D\u0430 \u0447\u0442\u0435\u043D\u0438\u0435 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0433\u043E \u0444\u0430\u0439\u043B\u0430. \u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u0437\u0430\u043F\u0438\u0441\u044C \u0438 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
+            }
+          } else {
+            throw new Error(
+              "\u041F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430 Spotify \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F \u043A \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u043C\u0443 \u0444\u0430\u0439\u043B\u0443 (\u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C\xBB \u0438\u043B\u0438 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E)."
+            );
+          }
+        }
+      }
+      let file;
+      try {
+        file = await entry2.handle.getFile();
+      } catch (err) {
+        const name = err && typeof err === "object" ? err.name : "";
+        if (name === "NotFoundError") {
+          throw new Error(
+            `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \xAB${record.fileName || entry2.fileName || "\u0430\u0443\u0434\u0438\u043E"}\xBB \u0431\u044B\u043B \u0443\u0434\u0430\u043B\u0451\u043D \u0438\u043B\u0438 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0451\u043D.`
+          );
+        }
+        throw new Error(
+          `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \xAB${record.fileName || entry2.fileName || "\u0430\u0443\u0434\u0438\u043E"}\xBB: ${String(err)}`
+        );
+      }
+      const blobUrl2 = URL.createObjectURL(file);
+      return {
+        url: blobUrl2,
+        selectedQuality,
+        revoke: () => URL.revokeObjectURL(blobUrl2)
+      };
+    }
+    const entry = await getFromStore(STORE_BLOBS, record.mediaKey);
+    if (!entry?.blob) {
+      throw new Error("\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0430\u0443\u0434\u0438\u043E\u0444\u0430\u0439\u043B\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430 \u0432 \u0431\u0430\u0437\u0435. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0444\u0430\u0439\u043B \u0437\u0430\u043D\u043E\u0432\u043E.");
+    }
+    const blobUrl = URL.createObjectURL(entry.blob);
+    return {
+      url: blobUrl,
+      selectedQuality,
+      revoke: () => URL.revokeObjectURL(blobUrl)
+    };
+  }
+  async function checkRecordSource(record) {
+    if (record.sourceType === "https_url") {
+      const check = validateHttpsAudioUrl(record.audioUrl);
+      if (!check.valid || !check.normalized) {
+        return { ok: false, message: check.error || "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL." };
+      }
+      const candidates = [check.normalized, ...buildMirrorFallbackUrls(check.normalized)];
+      for (let i = 0; i < candidates.length; i++) {
+        const candidateUrl = candidates[i];
+        const probe = await new Promise((resolve) => {
+          const audio = new Audio();
+          audio.preload = "metadata";
+          let settled = false;
+          const done = (res) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            audio.src = "";
+            resolve(res);
+          };
+          const timer = setTimeout(() => {
+            done({ ok: false, message: "\u041F\u0440\u0435\u0432\u044B\u0448\u0435\u043D\u043E \u0432\u0440\u0435\u043C\u044F \u043E\u0436\u0438\u0434\u0430\u043D\u0438\u044F \u043E\u0442\u0432\u0435\u0442\u0430 \u043E\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 (\u0442\u0430\u0439\u043C\u0430\u0443\u0442 5 \u0441)." });
+          }, 5e3);
+          audio.addEventListener("loadedmetadata", () => {
+            const dur = Number.isFinite(audio.duration) ? ` (${Math.round(audio.duration)} \u0441)` : "";
+            const viaMirror = i > 0 ? " \u0447\u0435\u0440\u0435\u0437 \u0437\u0435\u0440\u043A\u0430\u043B\u043E hf-mirror.com" : "";
+            done({ ok: true, message: `\u0418\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D${viaMirror}${dur}.` });
+          });
+          audio.addEventListener("error", () => {
+            done({ ok: false, message: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0430\u0443\u0434\u0438\u043E \u043F\u043E \u0443\u043A\u0430\u0437\u0430\u043D\u043D\u043E\u043C\u0443 URL (\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0438\u043B\u0438 \u043D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442)." });
+          });
+          audio.src = candidateUrl;
+        });
+        if (probe.ok) return probe;
+        if (i === candidates.length - 1) return probe;
+      }
+    }
+    try {
+      const resolved = await resolveRecordToAudioUrl(record, true);
+      resolved.revoke();
+      return { ok: true, message: `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0444\u0430\u0439\u043B \xAB${record.fileName || "\u0430\u0443\u0434\u0438\u043E"}\xBB \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D.` };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        message: msg,
+        needsPermission: msg.includes("\u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u044F") || msg.includes("\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F")
+      };
+    }
   }
 
   // src/liberty-db/types.ts

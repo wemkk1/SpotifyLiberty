@@ -1,3 +1,4 @@
+import { getPlaybackAlternative } from "./playback-alternatives";
 import { parseAudioTagsFromBuffer, inferMetaFromFileName, type ParsedAudioTags } from "./audio-tags";
 import { validateHttpsAudioUrl } from "./parser";
 import {
@@ -264,9 +265,12 @@ export async function resolveRecordToAudioUrl(
     if (!check.valid || !check.normalized) {
       throw new Error(check.error || "Некорректная HTTPS-ссылка на аудио.");
     }
+    const alternate = getPlaybackAlternative(record.spotifyTrackId, check.normalized);
     return {
-      url: check.normalized,
-      fallbackUrls: buildMirrorFallbackUrls(check.normalized),
+      url: alternate ?? check.normalized,
+      fallbackUrls: alternate
+        ? [check.normalized, ...buildMirrorFallbackUrls(check.normalized)]
+        : buildMirrorFallbackUrls(check.normalized),
       selectedQuality,
       revoke: () => {},
     };
