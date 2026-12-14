@@ -33468,6 +33468,16 @@
 
   // src/liberty-db/playback-alternatives.ts
   var originals = {
+    "51m5E7rP4xjwowN7aKSfQW": {
+      original: "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/63607788.mp3",
+      alternate: "https://raw.githubusercontent.com/fcensor-data/FkCensorData_01/refs/heads/main/tracks/63607788",
+      sha256: "3cbef7170418e826c05ba38c38be605bfee3eb7c3500695c340d276791069361"
+    },
+    "33OCMBzyKH1hOz6QikVZbx": {
+      original: "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/83215345.mp3",
+      alternate: "https://raw.githubusercontent.com/fcensor-data/FkCensorData_04/refs/heads/main/tracks/83215345",
+      sha256: "092456f078f13e869b0840aa794bba3ee7beba414236939414ad21ff11e02bcf"
+    },
     "6xtySd0yC4119HzcGDpDX7": {
       original: "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/63607783.mp3",
       alternate: "https://raw.githubusercontent.com/fcensor-data/FkCensorData_01/refs/heads/main/tracks/63607783",
@@ -35987,9 +35997,9 @@
     async startReplacement(record, spotifyId, trackKey) {
       const gen = ++this.generationId;
       this.stopAudioInternal();
-      this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
       this.parallelPlayback = this.spotify.beginSilentPlayback?.() ?? false;
+      if (!this.parallelPlayback) this.issueSpotifyPause();
       this.setState({
         mode: "replacement",
         activeRecord: record,
@@ -36011,7 +36021,7 @@
         }
         this.activeRevoke = resolved.revoke;
         this.activeLoadedUrl = resolved.url;
-        this.issueSpotifyPause();
+        if (!this.parallelPlayback) this.issueSpotifyPause();
         this.syncVolumeFromSpotify();
         await this.loadWithFallbacks(resolved, gen);
         if (gen !== this.generationId) {
@@ -36265,7 +36275,7 @@
         this.stopAudioInternal();
         this.activeRevoke = resolved.revoke;
         this.activeLoadedUrl = resolved.url;
-        this.issueSpotifyPause();
+        if (!this.keepsSpotifyPlaying()) this.issueSpotifyPause();
         this.syncVolumeFromSpotify();
         this.setState({ isLoading: true, activeQuality: resolved.selectedQuality ?? null });
         await this.loadWithFallbacks(resolved, gen);
@@ -37243,22 +37253,11 @@ ${fontCss}`;
   // src/spotify-liberty/ui/native-lyrics-bridge.ts
   var INJECTED_WRAPPER_ID = "sl-native-lyrics-overlay";
   var NativeLyricsBridge = class {
-    engine;
-    store;
-    unsubEngine = null;
-    unsubStore = null;
-    observer = null;
-    syncTimer = null;
-    loadGen = 0;
-    currentTrackKey = null;
-    currentDoc = null;
-    lastActiveIndex = -2;
-    hiddenNativeSiblings = [];
-    injectedEl = null;
-    userScrollPauseUntil = 0;
-    constructor(engine, store) {
+    constructor(engine, store, sidebar = false) {
+      this.sidebar = sidebar;
       this.engine = engine;
       this.store = store;
+      this.wrapperId = INJECTED_WRAPPER_ID + (sidebar ? "-sidebar" : "");
       this.unsubEngine = this.engine.subscribe((st) => this.handleEngineState(st));
       this.unsubStore = this.store.subscribe(() => {
         const st = this.engine.getState();
@@ -37282,6 +37281,21 @@ ${fontCss}`;
         }
       }, 100);
     }
+    engine;
+    store;
+    unsubEngine = null;
+    unsubStore = null;
+    observer = null;
+    syncTimer = null;
+    loadGen = 0;
+    currentTrackKey = null;
+    currentDoc = null;
+    lastActiveIndex = -2;
+    hiddenNativeSiblings = [];
+    injectedEl = null;
+    userScrollPauseUntil = 0;
+    lyricsPending = false;
+    wrapperId;
     getActiveLyricsInfo() {
       return {
         loaded: this.currentDoc !== null,
@@ -37301,6 +37315,7 @@ ${fontCss}`;
     }
     handleEngineState(st) {
       if (st.mode === "idle" || !st.activeRecord || !this.store.getSettings().enableSyncedLyrics) {
+        this.loadGen++;
         this.currentTrackKey = null;
         this.currentDoc = null;
         this.lastActiveIndex = -2;
@@ -37309,9 +37324,12 @@ ${fontCss}`;
       }
       const trackKey = `${st.activeRecord.id}:${st.replacedSpotifyId || ""}`;
       if (trackKey !== this.currentTrackKey) {
+        this.unmountAndRestoreNative();
         this.currentTrackKey = trackKey;
         this.currentDoc = null;
+        this.lyricsPending = true;
         this.lastActiveIndex = -2;
+        this.ensureMounted(st);
         void this.loadLyricsForActive(st);
       } else {
         this.ensureMounted(st);
@@ -37335,17 +37353,30 @@ ${fontCss}`;
       if (gen !== this.loadGen) return;
       if (this.engine.getState().mode === "idle") return;
       this.currentDoc = doc;
+      this.lyricsPending = false;
       this.lastActiveIndex = -2;
       this.rebuildInjectedList();
       this.ensureMounted(this.engine.getState());
       this.syncHighlightAndScroll(this.engine.getState());
     }
     findNativeLyricsHost() {
+      if (this.sidebar) {
+        const sidebar = document.querySelector('.Root__right-sidebar, [data-testid="now-playing-view"], [data-testid="NPV_Panel_OpenDiv"]');
+        if (!sidebar) return null;
+        const explicit = sidebar.querySelector('[data-testid="lyrics-container"], [data-testid="lyrics-card"], .main-nowPlayingView-lyricsContent');
+        if (explicit) return explicit;
+        for (const heading of sidebar.querySelectorAll("h2,h3")) {
+          if (/^(Текст|Текст песни|Lyrics)$/i.test(heading.textContent?.trim() ?? "")) {
+            return heading.closest("section") ?? heading.parentElement?.parentElement ?? null;
+          }
+        }
+        return null;
+      }
       const existingLine = document.querySelector(".lyrics-lyricsContent-text");
       if (existingLine) {
         const lineRow = existingLine.parentElement;
         const listContainer = lineRow?.parentElement;
-        if (listContainer && listContainer.id !== INJECTED_WRAPPER_ID) {
+        if (listContainer && listContainer.id !== this.wrapperId && !existingLine.closest(".Root__right-sidebar")) {
           return listContainer;
         }
       }
@@ -37355,13 +37386,13 @@ ${fontCss}`;
       return contentWrapper;
     }
     ensureMounted(st) {
-      if (!this.currentDoc || st.mode === "idle") return;
+      if (st.mode === "idle") return;
       if (this.injectedEl && document.contains(this.injectedEl)) return;
       const host = this.findNativeLyricsHost();
       if (!host) return;
       this.unmountAndRestoreNative();
       const siblings = Array.from(host.children).filter(
-        (el) => el instanceof HTMLElement && el.id !== INJECTED_WRAPPER_ID
+        (el) => el instanceof HTMLElement && el.id !== this.wrapperId
       );
       this.hiddenNativeSiblings = siblings;
       for (const sib of siblings) {
@@ -37379,12 +37410,17 @@ ${fontCss}`;
     }
     rebuildInjectedList() {
       if (!this.currentDoc) {
-        this.injectedEl?.remove();
-        this.injectedEl = null;
+        const status = document.createElement("div");
+        status.id = this.wrapperId;
+        status.className = "sl-lyrics-container";
+        status.setAttribute("role", "status");
+        status.textContent = this.lyricsPending ? "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u0442\u0441\u044F \u0442\u0435\u043A\u0441\u0442 \u0437\u0430\u043C\u0435\u043D\u044B\u2026" : "\u0422\u0435\u043A\u0441\u0442 \u0437\u0430\u043C\u0435\u043D\u044B \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D";
+        this.injectedEl?.replaceWith(status);
+        this.injectedEl = status;
         return;
       }
       const wrap = document.createElement("div");
-      wrap.id = INJECTED_WRAPPER_ID;
+      wrap.id = this.wrapperId;
       wrap.className = "sl-lyrics-container";
       wrap.setAttribute("role", "region");
       wrap.setAttribute("aria-label", "\u0422\u0435\u043A\u0441\u0442 \u043F\u0435\u0441\u043D\u0438 (\u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u0441\u043E SpotifyLiberty)");
@@ -37477,6 +37513,7 @@ ${fontCss}`;
       this.hiddenNativeSiblings = [];
     }
     destroy() {
+      this.loadGen++;
       this.unsubEngine?.();
       this.unsubStore?.();
       this.observer?.disconnect();
@@ -37790,6 +37827,56 @@ ${fontCss}`;
       window.removeEventListener("keydown", this.onWinKeyDownCapture, { capture: true });
       document.removeEventListener("input", this.onVolumeInteract, { capture: true });
       document.removeEventListener("pointerup", this.onVolumeInteract, { capture: true });
+    }
+  };
+
+  // src/spotify-liberty/ui/track-markers.ts
+  var TrackMarkers = class {
+    constructor(store) {
+      this.store = store;
+      this.observer = new MutationObserver(() => this.schedule());
+      this.observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["href", "data-uri"] });
+      this.unsubscribe = store.subscribe(() => this.schedule());
+      this.schedule();
+    }
+    observer;
+    timer = null;
+    unsubscribe;
+    schedule() {
+      if (this.timer !== null) return;
+      this.timer = window.setTimeout(() => {
+        this.timer = null;
+        this.update();
+      }, 100);
+    }
+    update() {
+      for (const row of document.querySelectorAll('[data-testid="tracklist-row"]')) {
+        const link = row.querySelector('a[href*="/track/"], a[href^="spotify:track:"]');
+        const id = parseSpotifyTrackInput(link?.href ?? row.dataset.uri)?.id;
+        const existing = row.querySelector(".sl-track-star");
+        const replacement = id ? this.store.findReplacementForSpotifyTrack(id) : null;
+        if (!replacement) {
+          existing?.remove();
+          continue;
+        }
+        if (existing?.dataset.trackId === id) continue;
+        existing?.remove();
+        const title = link ?? row.querySelector('[data-testid="internal-track-link"]');
+        if (!title) continue;
+        const star = document.createElement("span");
+        star.className = "sl-track-star";
+        star.dataset.trackId = id;
+        star.textContent = " \u2605";
+        star.title = "\u0412\u0435\u0440\u0441\u0438\u044F \u0431\u0435\u0437 \u0446\u0435\u043D\u0437\u0443\u0440\u044B";
+        star.setAttribute("aria-label", "\u0412\u0435\u0440\u0441\u0438\u044F \u0431\u0435\u0437 \u0446\u0435\u043D\u0437\u0443\u0440\u044B");
+        title.insertAdjacentElement("afterend", star);
+      }
+    }
+    destroy() {
+      this.observer.disconnect();
+      this.unsubscribe();
+      if (this.timer !== null) window.clearTimeout(this.timer);
+      document.querySelectorAll(".sl-track-star").forEach((star) => star.remove());
     }
   };
 
@@ -38659,7 +38746,7 @@ ${fontCss}`;
       const settings = this.store.getSettings();
       const badge = document.createElement("span");
       badge.className = settings.globalReplacementsEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
-      badge.textContent = engState.mode === "replacement" ? `\u0417\u0430\u043C\u0435\u043D\u0430 \u0438\u0433\u0440\u0430\u0435\u0442${engState.activeQuality ? ` \u2022 ${engState.activeQuality.variant.label}` : ""}` : engState.mode === "library" ? "\u0418\u0433\u0440\u0430\u0435\u0442 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430" : settings.globalReplacementsEnabled ? "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u043A\u043B." : "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u044B\u043A\u043B.";
+      badge.textContent = engState.isLoading ? "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u0442\u0441\u044F \u0430\u0443\u0434\u0438\u043E\u2026" : engState.mode === "replacement" ? `\u0417\u0430\u043C\u0435\u043D\u0430 \u0438\u0433\u0440\u0430\u0435\u0442${engState.activeQuality ? ` \u2022 ${engState.activeQuality.variant.label}` : ""}` : engState.mode === "library" ? "\u0418\u0433\u0440\u0430\u0435\u0442 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430" : settings.globalReplacementsEnabled ? "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u043A\u043B." : "\u0410\u0432\u0442\u043E\u0437\u0430\u043C\u0435\u043D\u0430 \u0432\u044B\u043A\u043B.";
       titleGroup.appendChild(badge);
       header.appendChild(titleGroup);
       const closeBtn = document.createElement("button");
@@ -40727,6 +40814,9 @@ ${fontCss}`;
       body:not(.sl-no-transitions) .sl-track-row:hover .sl-cover img { transform:scale(1.06); }
       .sl-btn:active { transform:scale(.96); }
     }
+    .sl-track-star { color:var(--sl-accent,#ffca66); margin-inline-start:5px; font-size:12px; cursor:help; flex-shrink:0; }
+    #sl-native-lyrics-overlay-sidebar { max-height:380px; overflow-y:auto; padding:16px; }
+    #sl-native-lyrics-overlay-sidebar .sl-lyric-line { font-size:20px; line-height:1.5; padding:6px 0; }
     @media (prefers-reduced-motion: reduce) { .sl-overlay * { animation:none!important; transition:none!important; } }
   `;
     document.head.appendChild(style);
@@ -40754,6 +40844,7 @@ ${fontCss}`;
     }
     injectLibertyStyles();
     const store = new LibertyDbStore();
+    const trackMarkers = new TrackMarkers(store);
     const audio = new HtmlAudioAdapter();
     const bridge = new SpicetifyBridge();
     const engine = new PlaybackEngine(
@@ -40774,6 +40865,7 @@ ${fontCss}`;
     const panel = new LibertyPanel(store, engine);
     const nativePlaybar = new NativePlaybarBridge(engine);
     const nativeLyrics = new NativeLyricsBridge(engine, store);
+    const sidebarLyrics = new NativeLyricsBridge(engine, store, true);
     try {
       new Spicetify.Topbar.Button(
         "SpotifyLiberty \u2014 \u0417\u0430\u043C\u0435\u043D\u044B, \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0438\u0435 \u0438 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430",
@@ -40797,7 +40889,7 @@ ${fontCss}`;
           const show = store.getSettings().showActiveIndicator;
           widget.active = show && st.mode !== "idle";
           const qLabel = st.activeQuality ? ` \u2022 ${st.activeQuality.variant.label}` : "";
-          widget.label = st.mode === "replacement" && st.activeRecord ? `SpotifyLiberty: \u0438\u0433\u0440\u0430\u0435\u0442 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B (${st.activeRecord.title}${qLabel})` : st.mode === "library" && st.activeRecord ? `SpotifyLiberty: \u043B\u0438\u0447\u043D\u0430\u044F \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430 (${st.activeRecord.title}${qLabel})` : "SpotifyLiberty";
+          widget.label = st.isLoading ? "SpotifyLiberty: \u0437\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u0442\u0441\u044F \u0430\u0443\u0434\u0438\u043E\u2026" : st.mode === "replacement" && st.activeRecord ? `SpotifyLiberty: \u0438\u0433\u0440\u0430\u0435\u0442 \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B (${st.activeRecord.title}${qLabel})` : st.mode === "library" && st.activeRecord ? `SpotifyLiberty: \u043B\u0438\u0447\u043D\u0430\u044F \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430 (${st.activeRecord.title}${qLabel})` : "SpotifyLiberty";
         });
       }
     } catch (err) {
@@ -40828,7 +40920,9 @@ ${fontCss}`;
         unsubVisuals();
         detach();
         nativeLyrics.destroy();
+        sidebarLyrics.destroy();
         nativePlaybar.destroy();
+        trackMarkers.destroy();
         effects.destroy();
         appearance.destroy();
         panel.close();

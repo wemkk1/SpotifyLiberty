@@ -150,6 +150,7 @@ test("parallel replacement follows native playback and releases mute on track ch
   assert.equal(spotify.silent, true);
   assert.equal(spotify.paused, false);
   assert.equal(engine.keepsSpotifyPlaying(), true);
+  assert.equal(spotify.pauseCount, 0, "parallel startup must not enqueue native pause events that stop replacement audio later");
   engine.togglePlay();
   assert.equal(audio.paused, true);
   assert.equal(spotify.paused, true);

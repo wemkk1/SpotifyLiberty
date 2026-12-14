@@ -500,6 +500,9 @@ export function injectLibertyStyles(): void {
       body:not(.sl-no-transitions) .sl-track-row:hover .sl-cover img { transform:scale(1.06); }
       .sl-btn:active { transform:scale(.96); }
     }
+    .sl-track-star { color:var(--sl-accent,#ffca66); margin-inline-start:5px; font-size:12px; cursor:help; flex-shrink:0; }
+    #sl-native-lyrics-overlay-sidebar { max-height:380px; overflow-y:auto; padding:16px; }
+    #sl-native-lyrics-overlay-sidebar .sl-lyric-line { font-size:20px; line-height:1.5; padding:6px 0; }
     @media (prefers-reduced-motion: reduce) { .sl-overlay * { animation:none!important; transition:none!important; } }
   `;
   document.head.appendChild(style);

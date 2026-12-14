@@ -31,10 +31,13 @@ export class NativeLyricsBridge {
   private hiddenNativeSiblings: HTMLElement[] = [];
   private injectedEl: HTMLDivElement | null = null;
   private userScrollPauseUntil = 0;
+  private lyricsPending = false;
+  private readonly wrapperId: string;
 
-  constructor(engine: PlaybackEngine, store: LibertyDbStore) {
+  constructor(engine: PlaybackEngine, store: LibertyDbStore, private sidebar = false) {
     this.engine = engine;
     this.store = store;
+    this.wrapperId = INJECTED_WRAPPER_ID + (sidebar ? "-sidebar" : "");
 
     this.unsubEngine = this.engine.subscribe((st) => this.handleEngineState(st));
     this.unsubStore = this.store.subscribe(() => {
@@ -91,6 +94,7 @@ export class NativeLyricsBridge {
 
   private handleEngineState(st: PlaybackEngineState): void {
     if (st.mode === "idle" || !st.activeRecord || !this.store.getSettings().enableSyncedLyrics) {
+      this.loadGen++;
       this.currentTrackKey = null;
       this.currentDoc = null;
       this.lastActiveIndex = -2;
@@ -100,9 +104,12 @@ export class NativeLyricsBridge {
 
     const trackKey = `${st.activeRecord.id}:${st.replacedSpotifyId || ""}`;
     if (trackKey !== this.currentTrackKey) {
+      this.unmountAndRestoreNative();
       this.currentTrackKey = trackKey;
       this.currentDoc = null;
+      this.lyricsPending = true;
       this.lastActiveIndex = -2;
+      this.ensureMounted(st);
       void this.loadLyricsForActive(st);
     } else {
       this.ensureMounted(st);
@@ -130,6 +137,7 @@ export class NativeLyricsBridge {
     if (this.engine.getState().mode === "idle") return;
 
     this.currentDoc = doc;
+    this.lyricsPending = false;
     this.lastActiveIndex = -2;
     this.rebuildInjectedList();
     this.ensureMounted(this.engine.getState());
@@ -137,13 +145,25 @@ export class NativeLyricsBridge {
   }
 
   private findNativeLyricsHost(): HTMLElement | null {
+    if (this.sidebar) {
+      const sidebar = document.querySelector<HTMLElement>('.Root__right-sidebar, [data-testid="now-playing-view"], [data-testid="NPV_Panel_OpenDiv"]');
+      if (!sidebar) return null;
+      const explicit = sidebar.querySelector<HTMLElement>('[data-testid="lyrics-container"], [data-testid="lyrics-card"], .main-nowPlayingView-lyricsContent');
+      if (explicit) return explicit;
+      for (const heading of sidebar.querySelectorAll<HTMLElement>("h2,h3")) {
+        if (/^(Текст|Текст песни|Lyrics)$/i.test(heading.textContent?.trim() ?? "")) {
+          return heading.closest("section") ?? heading.parentElement?.parentElement ?? null;
+        }
+      }
+      return null;
+    }
     // Spotify native /lyrics page containers across 1.2.x and 1.3.x
     const existingLine = document.querySelector<HTMLElement>(".lyrics-lyricsContent-text");
     if (existingLine) {
       // Walk up to the list container holding all lyric line divs
       const lineRow = existingLine.parentElement;
       const listContainer = lineRow?.parentElement;
-      if (listContainer && listContainer.id !== INJECTED_WRAPPER_ID) {
+      if (listContainer && listContainer.id !== this.wrapperId && !existingLine.closest(".Root__right-sidebar")) {
         return listContainer;
       }
     }
@@ -156,7 +176,7 @@ export class NativeLyricsBridge {
   }
 
   private ensureMounted(st: PlaybackEngineState): void {
-    if (!this.currentDoc || st.mode === "idle") return;
+    if (st.mode === "idle") return;
     if (this.injectedEl && document.contains(this.injectedEl)) return;
 
     const host = this.findNativeLyricsHost();
@@ -166,7 +186,7 @@ export class NativeLyricsBridge {
 
     // Hide Spotify's native lyric rows (which are frozen at 0:00 while Spotify is paused)
     const siblings = Array.from(host.children).filter(
-      (el): el is HTMLElement => el instanceof HTMLElement && el.id !== INJECTED_WRAPPER_ID
+      (el): el is HTMLElement => el instanceof HTMLElement && el.id !== this.wrapperId
     );
     this.hiddenNativeSiblings = siblings;
     for (const sib of siblings) {
@@ -186,13 +206,18 @@ export class NativeLyricsBridge {
 
   private rebuildInjectedList(): void {
     if (!this.currentDoc) {
-      this.injectedEl?.remove();
-      this.injectedEl = null;
+      const status = document.createElement("div");
+      status.id = this.wrapperId;
+      status.className = "sl-lyrics-container";
+      status.setAttribute("role", "status");
+      status.textContent = this.lyricsPending ? "Загружается текст замены…" : "Текст замены недоступен";
+      this.injectedEl?.replaceWith(status);
+      this.injectedEl = status;
       return;
     }
 
     const wrap = document.createElement("div");
-    wrap.id = INJECTED_WRAPPER_ID;
+    wrap.id = this.wrapperId;
     wrap.className = "sl-lyrics-container";
     wrap.setAttribute("role", "region");
     wrap.setAttribute("aria-label", "Текст песни (синхронизировано со SpotifyLiberty)");
@@ -308,6 +333,7 @@ export class NativeLyricsBridge {
   }
 
   destroy(): void {
+    this.loadGen++;
     this.unsubEngine?.();
     this.unsubStore?.();
     this.observer?.disconnect();

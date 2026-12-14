@@ -360,7 +360,7 @@ export class LibertyPanel {
     const badge = document.createElement("span");
     badge.className = settings.globalReplacementsEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
     badge.textContent =
-      engState.mode === "replacement"
+      engState.isLoading ? "Загружается аудио…" : engState.mode === "replacement"
         ? `Замена играет${engState.activeQuality ? ` • ${engState.activeQuality.variant.label}` : ""}`
         : engState.mode === "library"
           ? "Играет библиотека"

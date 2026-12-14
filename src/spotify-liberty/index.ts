@@ -7,6 +7,7 @@ import { AppearanceManager } from "./ui/appearance-manager";
 import { EffectsManager } from "./ui/effects-manager";
 import { NativeLyricsBridge } from "./ui/native-lyrics-bridge";
 import { NativePlaybarBridge } from "./ui/native-playbar-bridge";
+import { TrackMarkers } from "./ui/track-markers";
 import { LibertyPanel } from "./ui/panel";
 import { injectLibertyStyles } from "./ui/styles";
 
@@ -43,6 +44,7 @@ async function bootstrap(): Promise<void> {
   injectLibertyStyles();
 
   const store = new LibertyDbStore();
+  const trackMarkers = new TrackMarkers(store);
   const audio = new HtmlAudioAdapter();
   const bridge = new SpicetifyBridge();
   const engine = new PlaybackEngine(store, audio, bridge, (record, pref) =>
@@ -63,6 +65,7 @@ async function bootstrap(): Promise<void> {
   const panel = new LibertyPanel(store, engine);
   const nativePlaybar = new NativePlaybarBridge(engine);
   const nativeLyrics = new NativeLyricsBridge(engine, store);
+  const sidebarLyrics = new NativeLyricsBridge(engine, store, true);
 
   // Topbar button to open SpotifyLiberty
   try {
@@ -90,7 +93,7 @@ async function bootstrap(): Promise<void> {
         const show = store.getSettings().showActiveIndicator;
         widget.active = show && st.mode !== "idle";
         const qLabel = st.activeQuality ? ` • ${st.activeQuality.variant.label}` : "";
-        widget.label =
+        widget.label = st.isLoading ? "SpotifyLiberty: загружается аудио…" :
           st.mode === "replacement" && st.activeRecord
             ? `SpotifyLiberty: играет оригинал (${st.activeRecord.title}${qLabel})`
             : st.mode === "library" && st.activeRecord
@@ -131,7 +134,9 @@ async function bootstrap(): Promise<void> {
       unsubVisuals();
       detach();
       nativeLyrics.destroy();
+      sidebarLyrics.destroy();
       nativePlaybar.destroy();
+      trackMarkers.destroy();
       effects.destroy();
       appearance.destroy();
       panel.close();

@@ -545,10 +545,10 @@ export class PlaybackEngine {
   ): Promise<void> {
     const gen = ++this.generationId;
     this.stopAudioInternal();
-    this.issueSpotifyPause();
     this.syncVolumeFromSpotify();
 
     this.parallelPlayback = this.spotify.beginSilentPlayback?.() ?? false;
+    if (!this.parallelPlayback) this.issueSpotifyPause();
 
     this.setState({
       mode: "replacement",
@@ -573,7 +573,7 @@ export class PlaybackEngine {
 
       this.activeRevoke = resolved.revoke;
       this.activeLoadedUrl = resolved.url;
-      this.issueSpotifyPause();
+      if (!this.parallelPlayback) this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
       await this.loadWithFallbacks(resolved, gen);
 
@@ -858,7 +858,7 @@ export class PlaybackEngine {
       this.stopAudioInternal();
       this.activeRevoke = resolved.revoke;
       this.activeLoadedUrl = resolved.url;
-      this.issueSpotifyPause();
+      if (!this.keepsSpotifyPlaying()) this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
       this.setState({ isLoading: true, activeQuality: resolved.selectedQuality ?? null });
 
