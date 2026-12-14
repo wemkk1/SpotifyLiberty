@@ -51,6 +51,10 @@ export interface SpotifyPlayerAdapter {
   getVolume(): number;
   getMute(): boolean;
   getRepeat(): number; // 0 = off, 1 = context, 2 = track
+  beginSilentPlayback?(): boolean;
+  endSilentPlayback?(): void;
+  seek?(seconds: number): void;
+  getProgress?(): number;
   notify(message: string, isError?: boolean): void;
 }
 
@@ -247,6 +251,17 @@ export class PlaybackEngine {
   private lastHandledSpotifyKey: string | null = null;
 
   private activeLoadedUrl: string | null = null;
+  private parallelPlayback = false;
+
+  keepsSpotifyPlaying(): boolean {
+    return this.parallelPlayback && this.state.mode === "replacement";
+  }
+
+  private releaseSilentPlayback(): void {
+    if (!this.parallelPlayback) return;
+    this.parallelPlayback = false;
+    this.spotify.endSilentPlayback?.();
+  }
   private state: PlaybackEngineState = {
     mode: "idle",
     activeRecord: null,
@@ -353,6 +368,14 @@ export class PlaybackEngine {
    */
   syncVolume(): void {
     this.syncVolumeFromSpotify();
+    if (this.keepsSpotifyPlaying() && !this.state.isLoading) {
+      const snap = this.spotify.getCurrentTrack();
+      if (parseSpotifyTrackInput(snap?.uri)?.id !== this.state.replacedSpotifyId) return;
+      const progress = this.spotify.getProgress?.();
+      if (progress !== undefined && Number.isFinite(progress) && Math.abs(progress - this.audio.currentTime) > 1.5) {
+        this.audio.seek(progress);
+      }
+    }
   }
 
   /**
@@ -461,6 +484,18 @@ export class PlaybackEngine {
   onSpotifyPlayPause(snap: SpotifyTrackSnapshot | null): void {
     if (!snap) return;
 
+    if (this.keepsSpotifyPlaying()) {
+      if (parseSpotifyTrackInput(snap.uri)?.id !== this.state.replacedSpotifyId) {
+        this.stopToIdle();
+      } else if (!this.state.isLoading) {
+        if (snap.isPaused) this.audio.pause();
+        else if (this.audio.paused) void this.audio.play().catch(err => {
+          this.handlePlaybackFailure(this.generationId, String(err));
+        });
+      }
+      return;
+    }
+
     // Ignore events immediately following our own spotify.pause() call
     if (snap.isPaused && Date.now() - this.lastSpotifyPauseIssuedAt < 350) {
       return;
@@ -513,6 +548,8 @@ export class PlaybackEngine {
     this.issueSpotifyPause();
     this.syncVolumeFromSpotify();
 
+    this.parallelPlayback = this.spotify.beginSilentPlayback?.() ?? false;
+
     this.setState({
       mode: "replacement",
       activeRecord: record,
@@ -545,8 +582,10 @@ export class PlaybackEngine {
         return;
       }
 
-      // Ensure Spotify is definitely paused when our audio starts
-      this.issueSpotifyPause();
+      if (this.parallelPlayback) {
+        this.spotify.seek?.(this.audio.currentTime);
+        this.spotify.play();
+      } else this.issueSpotifyPause();
       this.setState({
         isLoading: false,
         isPlaying: !this.audio.paused,
@@ -573,6 +612,7 @@ export class PlaybackEngine {
 
     this.stopAudioInternal();
     this.issueSpotifyPause();
+    this.releaseSilentPlayback();
     this.syncVolumeFromSpotify();
 
     this.setState({
@@ -648,6 +688,8 @@ export class PlaybackEngine {
     }
 
     this.stopAudioInternal();
+    if (this.keepsSpotifyPlaying() && !this.store.getSettings().fallbackToSpotifyOnError) this.spotify.pause();
+    this.releaseSilentPlayback();
     this.setState({
       mode: "idle",
       activeRecord: null,
@@ -673,6 +715,7 @@ export class PlaybackEngine {
       if (repeat === 2) {
         // Repeat One: replay our replacement track from 0
         this.audio.seek(0);
+        if (this.keepsSpotifyPlaying()) this.spotify.seek?.(0);
         this.audio.play().catch((err) => {
           this.handlePlaybackFailure(gen, err instanceof Error ? err.message : String(err));
         });
@@ -720,6 +763,17 @@ export class PlaybackEngine {
 
   togglePlay(): void {
     if (this.state.mode === "idle") return;
+    if (this.keepsSpotifyPlaying()) {
+      if (this.state.isLoading) return;
+      if (this.audio.paused) {
+        this.spotify.play();
+        void this.audio.play().catch(err => this.handlePlaybackFailure(this.generationId, String(err)));
+      } else {
+        this.audio.pause();
+        this.spotify.pause();
+      }
+      return;
+    }
     if (this.audio.paused) {
       this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
@@ -734,6 +788,7 @@ export class PlaybackEngine {
   seek(seconds: number): void {
     if (this.state.mode === "idle") return;
     this.audio.seek(seconds);
+    if (this.keepsSpotifyPlaying()) this.spotify.seek?.(this.audio.currentTime);
     this.setState({ currentTimeSec: this.audio.currentTime });
   }
 
@@ -819,7 +874,10 @@ export class PlaybackEngine {
       if (!wasPlaying) {
         this.audio.pause();
       }
-      this.issueSpotifyPause();
+      if (this.keepsSpotifyPlaying()) {
+        this.spotify.seek?.(this.audio.currentTime);
+        if (wasPlaying) this.spotify.play();
+      } else this.issueSpotifyPause();
       this.setState({
         isLoading: false,
         isPlaying: wasPlaying && !this.audio.paused,
@@ -839,6 +897,11 @@ export class PlaybackEngine {
     this.generationId++;
     this.activeLoadedUrl = null;
     this.stopAudioInternal();
+    if (this.keepsSpotifyPlaying() &&
+        parseSpotifyTrackInput(this.spotify.getCurrentTrack()?.uri)?.id === this.state.replacedSpotifyId) {
+      this.spotify.pause();
+    }
+    this.releaseSilentPlayback();
     this.setState({
       mode: "idle",
       activeRecord: null,

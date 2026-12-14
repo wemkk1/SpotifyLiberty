@@ -35759,6 +35759,15 @@
     lastSpotifyPauseIssuedAt = 0;
     lastHandledSpotifyKey = null;
     activeLoadedUrl = null;
+    parallelPlayback = false;
+    keepsSpotifyPlaying() {
+      return this.parallelPlayback && this.state.mode === "replacement";
+    }
+    releaseSilentPlayback() {
+      if (!this.parallelPlayback) return;
+      this.parallelPlayback = false;
+      this.spotify.endSilentPlayback?.();
+    }
     state = {
       mode: "idle",
       activeRecord: null,
@@ -35845,6 +35854,14 @@
      */
     syncVolume() {
       this.syncVolumeFromSpotify();
+      if (this.keepsSpotifyPlaying() && !this.state.isLoading) {
+        const snap = this.spotify.getCurrentTrack();
+        if (parseSpotifyTrackInput(snap?.uri)?.id !== this.state.replacedSpotifyId) return;
+        const progress = this.spotify.getProgress?.();
+        if (progress !== void 0 && Number.isFinite(progress) && Math.abs(progress - this.audio.currentTime) > 1.5) {
+          this.audio.seek(progress);
+        }
+      }
     }
     /**
      * Called on Spicetify.Player "songchange".
@@ -35925,6 +35942,17 @@
      */
     onSpotifyPlayPause(snap) {
       if (!snap) return;
+      if (this.keepsSpotifyPlaying()) {
+        if (parseSpotifyTrackInput(snap.uri)?.id !== this.state.replacedSpotifyId) {
+          this.stopToIdle();
+        } else if (!this.state.isLoading) {
+          if (snap.isPaused) this.audio.pause();
+          else if (this.audio.paused) void this.audio.play().catch((err) => {
+            this.handlePlaybackFailure(this.generationId, String(err));
+          });
+        }
+        return;
+      }
       if (snap.isPaused && Date.now() - this.lastSpotifyPauseIssuedAt < 350) {
         return;
       }
@@ -35961,6 +35989,7 @@
       this.stopAudioInternal();
       this.issueSpotifyPause();
       this.syncVolumeFromSpotify();
+      this.parallelPlayback = this.spotify.beginSilentPlayback?.() ?? false;
       this.setState({
         mode: "replacement",
         activeRecord: record,
@@ -35989,7 +36018,10 @@
           this.stopAudioInternal();
           return;
         }
-        this.issueSpotifyPause();
+        if (this.parallelPlayback) {
+          this.spotify.seek?.(this.audio.currentTime);
+          this.spotify.play();
+        } else this.issueSpotifyPause();
         this.setState({
           isLoading: false,
           isPlaying: !this.audio.paused,
@@ -36014,6 +36046,7 @@
       const gen = ++this.generationId;
       this.stopAudioInternal();
       this.issueSpotifyPause();
+      this.releaseSilentPlayback();
       this.syncVolumeFromSpotify();
       this.setState({
         mode: "library",
@@ -36081,6 +36114,8 @@
         this.bypassedTrackKey = this.makeTrackKey(snap);
       }
       this.stopAudioInternal();
+      if (this.keepsSpotifyPlaying() && !this.store.getSettings().fallbackToSpotifyOnError) this.spotify.pause();
+      this.releaseSilentPlayback();
       this.setState({
         mode: "idle",
         activeRecord: null,
@@ -36102,6 +36137,7 @@
         const repeat = this.spotify.getRepeat();
         if (repeat === 2) {
           this.audio.seek(0);
+          if (this.keepsSpotifyPlaying()) this.spotify.seek?.(0);
           this.audio.play().catch((err) => {
             this.handlePlaybackFailure(gen, err instanceof Error ? err.message : String(err));
           });
@@ -36142,6 +36178,17 @@
     }
     togglePlay() {
       if (this.state.mode === "idle") return;
+      if (this.keepsSpotifyPlaying()) {
+        if (this.state.isLoading) return;
+        if (this.audio.paused) {
+          this.spotify.play();
+          void this.audio.play().catch((err) => this.handlePlaybackFailure(this.generationId, String(err)));
+        } else {
+          this.audio.pause();
+          this.spotify.pause();
+        }
+        return;
+      }
       if (this.audio.paused) {
         this.issueSpotifyPause();
         this.syncVolumeFromSpotify();
@@ -36155,6 +36202,7 @@
     seek(seconds) {
       if (this.state.mode === "idle") return;
       this.audio.seek(seconds);
+      if (this.keepsSpotifyPlaying()) this.spotify.seek?.(this.audio.currentTime);
       this.setState({ currentTimeSec: this.audio.currentTime });
     }
     next() {
@@ -36231,7 +36279,10 @@
         if (!wasPlaying) {
           this.audio.pause();
         }
-        this.issueSpotifyPause();
+        if (this.keepsSpotifyPlaying()) {
+          this.spotify.seek?.(this.audio.currentTime);
+          if (wasPlaying) this.spotify.play();
+        } else this.issueSpotifyPause();
         this.setState({
           isLoading: false,
           isPlaying: wasPlaying && !this.audio.paused,
@@ -36250,6 +36301,10 @@
       this.generationId++;
       this.activeLoadedUrl = null;
       this.stopAudioInternal();
+      if (this.keepsSpotifyPlaying() && parseSpotifyTrackInput(this.spotify.getCurrentTrack()?.uri)?.id === this.state.replacedSpotifyId) {
+        this.spotify.pause();
+      }
+      this.releaseSilentPlayback();
       this.setState({
         mode: "idle",
         activeRecord: null,
@@ -36289,6 +36344,71 @@
     }
   }
   var SpicetifyBridge = class {
+    restoreVolume = null;
+    recoveryKey = "spotify-liberty:native-volume";
+    constructor() {
+      try {
+        const saved = localStorage.getItem(this.recoveryKey);
+        if (saved !== null) {
+          const volume = Number(saved);
+          if (Number.isFinite(volume) && volume >= 0 && volume <= 1) Spicetify.Player.setVolume(volume);
+          localStorage.removeItem(this.recoveryKey);
+        }
+      } catch {
+      }
+    }
+    saveVolume(volume) {
+      try {
+        if (volume === null) localStorage.removeItem(this.recoveryKey);
+        else localStorage.setItem(this.recoveryKey, String(volume));
+      } catch {
+      }
+    }
+    beginSilentPlayback() {
+      if (this.restoreVolume) return true;
+      const api = Spicetify.Platform.PlaybackAPI;
+      if (!api || typeof api.setVolume !== "function") return false;
+      const originalSet = api.setVolume;
+      const originalGet = Spicetify.Player.getVolume;
+      let volume = originalGet();
+      if (!Number.isFinite(volume)) return false;
+      this.saveVolume(volume);
+      const setSilentVolume = (level) => {
+        if (!Number.isFinite(level)) return;
+        volume = Math.max(0, Math.min(1, level));
+        this.saveVolume(volume);
+        originalSet.call(api, 0);
+      };
+      try {
+        api.setVolume = setSilentVolume;
+        Spicetify.Player.getVolume = () => volume;
+        originalSet.call(api, 0);
+      } catch {
+        api.setVolume = originalSet;
+        Spicetify.Player.getVolume = originalGet;
+        originalSet.call(api, volume);
+        this.saveVolume(null);
+        return false;
+      }
+      this.restoreVolume = () => {
+        if (api.setVolume === setSilentVolume) api.setVolume = originalSet;
+        Spicetify.Player.getVolume = originalGet;
+        originalSet.call(api, volume);
+        this.saveVolume(null);
+      };
+      return true;
+    }
+    endSilentPlayback() {
+      const restore = this.restoreVolume;
+      this.restoreVolume = null;
+      restore?.();
+    }
+    seek(seconds) {
+      Spicetify.Player.seek(Math.round(seconds * 1e3));
+    }
+    getProgress() {
+      return Spicetify.Player.getProgress() / 1e3;
+    }
     getCurrentTrack() {
       return readSpicetifyTrackSnapshot();
     }
@@ -36350,6 +36470,8 @@
     }
   };
   function attachSpicetifyListeners(engine) {
+    const onUnload = () => engine.stopToIdle();
+    window.addEventListener("beforeunload", onUnload);
     const onSongChange = () => {
       void engine.onSpotifySongChange(readSpicetifyTrackSnapshot());
     };
@@ -36362,7 +36484,7 @@
       const st = engine.getState();
       if (st.mode !== "idle") {
         engine.syncVolume();
-        if (st.isPlaying || st.isLoading) {
+        if (!engine.keepsSpotifyPlaying() && (st.isPlaying || st.isLoading)) {
           try {
             if (Spicetify.Player?.isPlaying()) {
               Spicetify.Player.pause();
@@ -36406,6 +36528,8 @@
       void engine.onSpotifySongChange(initial);
     }
     return () => {
+      engine.stopToIdle();
+      window.removeEventListener("beforeunload", onUnload);
       Spicetify.Player.removeEventListener("songchange", onSongChange);
       Spicetify.Player.removeEventListener("onplaypause", onPlayPause);
       window.clearInterval(volumeTimer);

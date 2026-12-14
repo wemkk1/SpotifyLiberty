@@ -127,6 +127,72 @@ class MockSpotify implements SpotifyPlayerAdapter {
 const SP_ID_A = "4cOdK2wGLETKBW3PvgPWqT";
 const SP_ID_B = "111111111111111111111a";
 
+test("parallel replacement follows native playback and releases mute on track changes", async () => {
+  const store = new LibertyDbStore(new MemoryStorage());
+  store.importSnapshot({ schemaVersion: 3, tracks: [{
+    id: "parallel", title: "Sample", artist: "Artist", sourceType: "https_url",
+    audioUrl: "https://example.com/audio.mp3", spotifyTrackId: SP_ID_A,
+  }] });
+  store.bindSpotifyId("parallel", SP_ID_A, true);
+  class ParallelSpotify extends MockSpotify {
+    silent = false;
+    position = 0;
+    beginSilentPlayback() { this.silent = true; return true; }
+    endSilentPlayback() { this.silent = false; }
+    seek(seconds: number) { this.position = seconds; }
+    getProgress() { return this.position; }
+  }
+  const spotify = new ParallelSpotify();
+  const audio = new MockAudio();
+  const engine = new PlaybackEngine(store, audio, spotify, async () => ({ url: "https://example.com/audio.mp3", revoke() {} }));
+  spotify.track = { uri: `spotify:track:${SP_ID_A}`, title: "Sample", artist: "Artist", isPaused: false };
+  await engine.onSpotifySongChange(spotify.track);
+  assert.equal(spotify.silent, true);
+  assert.equal(spotify.paused, false);
+  assert.equal(engine.keepsSpotifyPlaying(), true);
+  engine.togglePlay();
+  assert.equal(audio.paused, true);
+  assert.equal(spotify.paused, true);
+  engine.togglePlay();
+  assert.equal(audio.paused, false);
+  assert.equal(spotify.paused, false);
+  engine.seek(42);
+  assert.equal(spotify.position, 42);
+  spotify.position = 60;
+  engine.syncVolume();
+  assert.equal(audio.currentTime, 60);
+  engine.onSpotifyPlayPause({ ...spotify.track, isPaused: true });
+  assert.equal(audio.paused, true);
+  engine.onSpotifyPlayPause(spotify.track);
+  await Promise.resolve();
+  assert.equal(audio.paused, false);
+  spotify.track = { ...spotify.track, uri: `spotify:track:${SP_ID_B}` };
+  await engine.onSpotifySongChange(spotify.track);
+  assert.equal(spotify.silent, false);
+  assert.equal(spotify.paused, false);
+  assert.equal(engine.getState().mode, "idle");
+});
+
+test("parallel source failure restores native playback and releases mute", async () => {
+  const store = new LibertyDbStore(new MemoryStorage());
+  store.importSnapshot({ schemaVersion: 3, tracks: [{
+    id: "failure", title: "Sample", sourceType: "https_url",
+    audioUrl: "https://example.com/audio.mp3", spotifyTrackId: SP_ID_A,
+  }] });
+  store.bindSpotifyId("failure", SP_ID_A, true);
+  const spotify = Object.assign(new MockSpotify(), {
+    silent: false,
+    beginSilentPlayback() { this.silent = true; return true; },
+    endSilentPlayback() { this.silent = false; },
+  });
+  const engine = new PlaybackEngine(store, new MockAudio(), spotify, async () => { throw new Error("offline"); });
+  spotify.track = { uri: `spotify:track:${SP_ID_A}`, title: "Sample", artist: "Artist", isPaused: false };
+  await engine.onSpotifySongChange(spotify.track);
+  assert.equal(spotify.silent, false);
+  assert.equal(spotify.paused, false);
+  assert.equal(engine.getState().mode, "idle");
+});
+
 test("rapid track switch cancels stale async replacement load and prevents double audio", async () => {
   const store = new LibertyDbStore(new MemoryStorage());
   store.addTrack({

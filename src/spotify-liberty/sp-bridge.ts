@@ -25,6 +25,75 @@ export function readSpicetifyTrackSnapshot(): SpotifyTrackSnapshot | null {
 }
 
 export class SpicetifyBridge implements SpotifyPlayerAdapter {
+  private restoreVolume: (() => void) | null = null;
+  private readonly recoveryKey = "spotify-liberty:native-volume";
+
+  constructor() {
+    try {
+      const saved = localStorage.getItem(this.recoveryKey);
+      if (saved !== null) {
+        const volume = Number(saved);
+        if (Number.isFinite(volume) && volume >= 0 && volume <= 1) Spicetify.Player.setVolume(volume);
+        localStorage.removeItem(this.recoveryKey);
+      }
+    } catch { /* Storage may be unavailable. */ }
+  }
+
+  private saveVolume(volume: number | null): void {
+    try {
+      if (volume === null) localStorage.removeItem(this.recoveryKey);
+      else localStorage.setItem(this.recoveryKey, String(volume));
+    } catch { /* Playback can continue without recovery storage. */ }
+  }
+
+  beginSilentPlayback(): boolean {
+    if (this.restoreVolume) return true;
+    const api = Spicetify.Platform.PlaybackAPI;
+    if (!api || typeof api.setVolume !== "function") return false;
+    const originalSet = api.setVolume;
+    const originalGet = Spicetify.Player.getVolume;
+    let volume = originalGet();
+    if (!Number.isFinite(volume)) return false;
+    this.saveVolume(volume);
+    const setSilentVolume = (level: number) => {
+      if (!Number.isFinite(level)) return;
+      volume = Math.max(0, Math.min(1, level));
+      this.saveVolume(volume);
+      originalSet.call(api, 0);
+    };
+    try {
+      api.setVolume = setSilentVolume;
+      Spicetify.Player.getVolume = () => volume;
+      originalSet.call(api, 0);
+    } catch {
+      api.setVolume = originalSet;
+      Spicetify.Player.getVolume = originalGet;
+      originalSet.call(api, volume);
+      this.saveVolume(null);
+      return false;
+    }
+    this.restoreVolume = () => {
+      if (api.setVolume === setSilentVolume) api.setVolume = originalSet;
+      Spicetify.Player.getVolume = originalGet;
+      originalSet.call(api, volume);
+      this.saveVolume(null);
+    };
+    return true;
+  }
+
+  endSilentPlayback(): void {
+    const restore = this.restoreVolume;
+    this.restoreVolume = null;
+    restore?.();
+  }
+
+  seek(seconds: number): void {
+    Spicetify.Player.seek(Math.round(seconds * 1000));
+  }
+
+  getProgress(): number {
+    return Spicetify.Player.getProgress() / 1000;
+  }
   getCurrentTrack(): SpotifyTrackSnapshot | null {
     return readSpicetifyTrackSnapshot();
   }
@@ -103,6 +172,8 @@ export class SpicetifyBridge implements SpotifyPlayerAdapter {
  * Wires Spicetify.Player events, periodic volume sync, and navigator.mediaSession to PlaybackEngine.
  */
 export function attachSpicetifyListeners(engine: PlaybackEngine): () => void {
+  const onUnload = () => engine.stopToIdle();
+  window.addEventListener("beforeunload", onUnload);
   const onSongChange = () => {
     void engine.onSpotifySongChange(readSpicetifyTrackSnapshot());
   };
@@ -119,7 +190,7 @@ export function attachSpicetifyListeners(engine: PlaybackEngine): () => void {
     const st = engine.getState();
     if (st.mode !== "idle") {
       engine.syncVolume();
-      if (st.isPlaying || st.isLoading) {
+      if (!engine.keepsSpotifyPlaying() && (st.isPlaying || st.isLoading)) {
         try {
           if (Spicetify.Player?.isPlaying()) {
             Spicetify.Player.pause();
@@ -173,6 +244,8 @@ export function attachSpicetifyListeners(engine: PlaybackEngine): () => void {
   }
 
   return () => {
+    engine.stopToIdle();
+    window.removeEventListener("beforeunload", onUnload);
     Spicetify.Player.removeEventListener("songchange", onSongChange);
     Spicetify.Player.removeEventListener("onplaypause", onPlayPause);
     window.clearInterval(volumeTimer);
