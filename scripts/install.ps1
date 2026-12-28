@@ -5,7 +5,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Spicetify = (Get-Command spicetify -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+$Spicetify = Get-Command spicetify.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $Spicetify -and $env:LOCALAPPDATA) {
+    $WingetCli = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\Spicetify.Spicetify_Microsoft.Winget.Source_8wekyb3d8bbwe\spicetify.exe'
+    if (Test-Path -LiteralPath $WingetCli -PathType Leaf) {
+        $Spicetify = Get-Command $WingetCli -CommandType Application
+    }
+}
 if (-not $Spicetify) {
     throw 'Spicetify CLI не найден. Инструкция по установке доступна на https://spicetify.app/docs/getting-started/'
 }

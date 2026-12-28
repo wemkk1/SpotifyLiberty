@@ -235,13 +235,10 @@ export class NativePlaybarBridge {
     const bar = this.getProgressBarEl();
     if (bar) {
       this.patchedProgress = true;
-      bar.style.setProperty("--progress-bar-transform", pctStr);
-      bar.style.setProperty("--progress-bar-duration", "0ms");
-      const inner = bar.querySelector<HTMLElement>(".progress-bar, [data-testid='progress-bar']");
-      if (inner) {
-        inner.style.setProperty("--progress-bar-transform", pctStr);
-        inner.style.setProperty("--progress-bar-duration", "0ms");
-      }
+      // Spotify keeps writing its own position inline every 200 ms; the stylesheet rule on this attribute outranks it.
+      bar.toggleAttribute("data-sl-progress", true);
+      bar.style.setProperty("--sl-progress", pctStr);
+      bar.style.setProperty("--sl-progress-duration", this.dragging ? "0ms" : "250ms");
       const range = bar.querySelector<HTMLInputElement>('input[type="range"]');
       if (range) {
         range.max = String(Math.max(1, Math.round(durationSec * 1000)));
@@ -328,13 +325,9 @@ export class NativePlaybarBridge {
       this.patchedProgress = false;
       const bar = this.getProgressBarEl();
       if (bar) {
-        bar.style.removeProperty("--progress-bar-transform");
-        bar.style.removeProperty("--progress-bar-duration");
-        const inner = bar.querySelector<HTMLElement>(".progress-bar, [data-testid='progress-bar']");
-        if (inner) {
-          inner.style.removeProperty("--progress-bar-transform");
-          inner.style.removeProperty("--progress-bar-duration");
-        }
+        bar.removeAttribute("data-sl-progress");
+        bar.style.removeProperty("--sl-progress");
+        bar.style.removeProperty("--sl-progress-duration");
       }
     }
 

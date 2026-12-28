@@ -28,7 +28,6 @@ export class NativeLyricsBridge {
   private currentTrackKey: string | null = null;
   private currentDoc: ParsedLyricsDocument | null = null;
   private lastActiveIndex = -2;
-  private hiddenNativeSiblings: HTMLElement[] = [];
   private injectedEl: HTMLDivElement | null = null;
   private userScrollPauseUntil = 0;
   private lyricsPending = false;
@@ -158,12 +157,13 @@ export class NativeLyricsBridge {
       return null;
     }
     // Spotify native /lyrics page containers across 1.2.x and 1.3.x
-    const existingLine = document.querySelector<HTMLElement>(".lyrics-lyricsContent-text");
+    const existingLine = Array.from(document.querySelectorAll<HTMLElement>(".lyrics-lyricsContent-text"))
+      .find((line) => !line.closest(".Root__right-sidebar"));
     if (existingLine) {
       // Walk up to the list container holding all lyric line divs
       const lineRow = existingLine.parentElement;
       const listContainer = lineRow?.parentElement;
-      if (listContainer && listContainer.id !== this.wrapperId && !existingLine.closest(".Root__right-sidebar")) {
+      if (listContainer && listContainer.id !== this.wrapperId) {
         return listContainer;
       }
     }
@@ -184,15 +184,8 @@ export class NativeLyricsBridge {
 
     this.unmountAndRestoreNative();
 
-    // Hide Spotify's native lyric rows (which are frozen at 0:00 while Spotify is paused)
-    const siblings = Array.from(host.children).filter(
-      (el): el is HTMLElement => el instanceof HTMLElement && el.id !== this.wrapperId
-    );
-    this.hiddenNativeSiblings = siblings;
-    for (const sib of siblings) {
-      sib.setAttribute("data-sl-prev-display", sib.style.display || "");
-      sib.style.display = "none";
-    }
+    // Hidden by CSS on the host: Spotify keeps adding new line elements while it re-renders.
+    host.setAttribute("data-sl-lyrics-host", "");
 
     if (!this.injectedEl) {
       this.rebuildInjectedList();
@@ -319,17 +312,10 @@ export class NativeLyricsBridge {
 
   private unmountAndRestoreNative(): void {
     if (this.injectedEl) {
+      this.injectedEl.parentElement?.removeAttribute("data-sl-lyrics-host");
       this.injectedEl.remove();
       this.injectedEl = null;
     }
-    for (const sib of this.hiddenNativeSiblings) {
-      if (document.contains(sib)) {
-        const prev = sib.getAttribute("data-sl-prev-display") ?? "";
-        sib.style.display = prev;
-        sib.removeAttribute("data-sl-prev-display");
-      }
-    }
-    this.hiddenNativeSiblings = [];
   }
 
   destroy(): void {

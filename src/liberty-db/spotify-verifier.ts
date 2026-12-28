@@ -737,7 +737,9 @@ export class SpicetifyCatalogClient implements SpotifyCatalogClient {
 export class PublicYandexMetadataClient implements YandexMetadataClient {
   async getTrackMeta(yandexTrackId: string, signal?: AbortSignal): Promise<SourceTrackMeta | null> {
     const resp = await fetch(`https://api.music.yandex.net/tracks/${encodeURIComponent(yandexTrackId)}`, {
-      signal,
+      signal: signal ?? AbortSignal.timeout(15000),
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
     });
     if (resp.status === 429) {
       const retrySec = Number(resp.headers.get("retry-after") || "3");

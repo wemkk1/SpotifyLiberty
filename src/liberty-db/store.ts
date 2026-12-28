@@ -1,10 +1,11 @@
 import { getCatalogTrack } from "./catalog";
+import { FckCatalog } from "./fck-catalog";
 import { safeAppearance } from "./security";
 import { buildLibertyDbExport, importLibertyDbJson, migrateRawTrackRecord } from "./importer";
 import { findExplicitReplacement, findMatchSuggestions } from "./matcher";
 import { deleteStoredMedia } from "./media-storage";
 import { generateRecordId, parseSpotifyTrackInput } from "./parser";
-import { RemoteLibertyDbClient, remoteEntryToTrackRecord } from "./remote-db";
+import { DEFAULT_REMOTE_LIBERTY_DB_URL as legacyIndex, RemoteLibertyDbClient, remoteEntryToTrackRecord } from "./remote-db";
 import type { VerificationResult } from "./spotify-verifier";
 import {
   DEFAULT_APPEARANCE,
@@ -122,6 +123,7 @@ export class LibertyDbStore {
   private listeners = new Set<StoreListener>();
   private storage: StorageBackend;
   private remoteDb: RemoteLibertyDbClient;
+  readonly catalog = new FckCatalog();
 
   constructor(storage?: StorageBackend, remoteDb?: RemoteLibertyDbClient) {
     this.storage = storage ?? getDefaultStorage();
@@ -136,6 +138,7 @@ export class LibertyDbStore {
       }
     });
     this.load();
+    this.remoteDb.select(legacyIndex);
   }
 
   getRemoteDb(): RemoteLibertyDbClient {
@@ -143,7 +146,15 @@ export class LibertyDbStore {
   }
 
   async refreshRemoteDb(force = false): Promise<{ ok: boolean; updated: boolean; message: string }> {
-    return this.remoteDb.refresh(this.settings.remoteLibertyDbUrl, force);
+    const previous = this.catalog.updated;
+    await this.catalog.refresh(force);
+    this.notifyListeners();
+    return {
+      ok: !this.catalog.failed,
+      updated: previous !== this.catalog.updated,
+      message: this.catalog.failed ? "F_ckCensor недоступен. Доступны только треки из последнего загруженного каталога."
+        : "F_ckCensor · " + this.catalog.rows.size + " записей",
+    };
   }
 
   private load(): void {
@@ -178,6 +189,7 @@ export class LibertyDbStore {
         this.settings = {
           ...DEFAULT_SETTINGS,
           ...ps,
+          remoteLibertyDbUrl: DEFAULT_SETTINGS.remoteLibertyDbUrl,
           appearance: safeAppearance(ps.appearance),
         };
       }
@@ -204,6 +216,11 @@ export class LibertyDbStore {
       if (typeof Spicetify !== "undefined") Spicetify.showNotification("Изменения не сохранены. Освободите место и повторите.", true);
       throw error;
     }
+    this.remoteDb.select(legacyIndex);
+    this.notifyListeners();
+  }
+
+  private notifyListeners(): void {
     for (const listener of this.listeners) {
       try {
         listener();
@@ -227,7 +244,7 @@ export class LibertyDbStore {
   }
 
   getReplacements(): LibertyTrackRecord[] {
-    return this.tracks.filter((t) => t.spotifyTrackId !== null || !t.inLibrary);
+    return this.tracks.filter(t => this.catalog.includes(t.spotifyTrackId));
   }
 
   getLibraryTracks(): LibertyTrackRecord[] {
@@ -249,6 +266,7 @@ export class LibertyDbStore {
     this.settings = {
       ...this.settings,
       ...patch,
+      remoteLibertyDbUrl: DEFAULT_SETTINGS.remoteLibertyDbUrl,
       appearance: patch.appearance
         ? {
             ...this.settings.appearance,
@@ -456,10 +474,11 @@ export class LibertyDbStore {
   findReplacementForSpotifyTrack(spotifyIdOrUri: string | null | undefined): LibertyTrackRecord | null {
     if (!this.settings.globalReplacementsEnabled || !spotifyIdOrUri) return null;
     const parsed = parseSpotifyTrackInput(spotifyIdOrUri);
-    if (!parsed) return null;
+    if (!parsed || !this.catalog.includes(parsed.id)) return null;
 
     const userOverride = this.tracks.find((t) => t.spotifyTrackId === parsed.id);
-    const remoteEntry = this.remoteDb.getBySpotifyTrackId(parsed.id);
+    const cached = this.remoteDb.getBySpotifyTrackId(parsed.id);
+    const remoteEntry = cached && this.catalog.lookup(cached) ? cached : null;
     if (userOverride) {
       const resolved = findExplicitReplacement([userOverride], parsed.id, true);
       if (!resolved) return null;
@@ -479,7 +498,7 @@ export class LibertyDbStore {
     }
 
     if (remoteEntry) {
-      if (this.remoteDb.getState().url === DEFAULT_SETTINGS.remoteLibertyDbUrl && getCatalogTrack(parsed.id)?.hash === null) return null;
+      if (this.remoteDb.getState().url === legacyIndex && getCatalogTrack(parsed.id)?.hash === null) return null;
       return remoteEntryToTrackRecord(remoteEntry);
     }
 
@@ -487,7 +506,7 @@ export class LibertyDbStore {
   }
 
   findSuggestionsForTrack(meta: PlaybackTrackMeta): MatchCandidate[] {
-    return findMatchSuggestions(this.tracks, meta);
+    return this.catalog.includes(meta.spotifyTrackId) ? findMatchSuggestions(this.getReplacements(), meta) : [];
   }
 
   exportSnapshot(): LibertyDbSnapshot {

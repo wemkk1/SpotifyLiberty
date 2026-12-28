@@ -1,6 +1,6 @@
 export const LIBERTY_DB_SCHEMA_VERSION = 3 as const;
 export const DEFAULT_REMOTE_LIBERTY_DB_URL =
-  "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json";
+  "https://s3.spb.sprinthost.ru/s3-1030490/list_v2.json";
 
 export type AudioSourceType = "local_handle" | "local_blob" | "https_url";
 
@@ -150,6 +150,7 @@ export type ThemePresetId =
   | "graphite"
   | "warm-charcoal"
   | "light"
+  | "new-year"
   | "custom";
 
 export interface ThemePalette {
@@ -168,7 +169,11 @@ export interface SnowSettings {
   opacity: number; // 0.1..1.0
 }
 
+export type InterfaceStyle = "classic" | "expressive";
+
 export interface AppearanceSettings {
+  /** Look of the Spotify shell itself; colours come from the palette. */
+  interfaceStyle: InterfaceStyle;
   fontPreset: FontPresetId;
   customFontName: string | null;
   customFontKey: string | null;
@@ -227,6 +232,7 @@ export interface PlaybackTrackMeta {
 }
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
+  interfaceStyle: "classic",
   fontPreset: "default",
   customFontName: null,
   customFontKey: null,

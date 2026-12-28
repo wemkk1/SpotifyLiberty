@@ -371,6 +371,19 @@ export class RemoteLibertyDbClient {
   private state: RemoteDbCacheState;
   private listeners = new Set<() => void>();
   private hydrationPromise: Promise<void>;
+  private selected?: string;
+  private generation = 0;
+
+  select(url: string): void {
+    if (this.selected === url) return;
+    this.selected = url;
+    this.generation++;
+    if (this.state.url !== url) {
+      this.state = { url, schemaVersion: null, generatedAt: null, fetchedAt: null,
+        activeCount: 0, invalidSkipped: 0, lastError: null, tracks: {} };
+      this.notify();
+    }
+  }
 
   constructor(storage?: RemoteStorageLike, fetcher?: FetchLike) {
     this.useIndexedDb = !storage && typeof indexedDB !== "undefined";
@@ -477,7 +490,7 @@ export class RemoteLibertyDbClient {
   }
 
   private applyParsedCache(parsed: (Partial<RemoteDbCacheState> & { compact?: number; compactTracks?: Record<string, unknown> }) | null): void {
-    if (!parsed || (parsed as { revision?: string }).revision !== catalogDigest) return;
+    if (!parsed || (this.selected && parsed.url !== this.selected) || (parsed as { revision?: string }).revision !== catalogDigest) return;
     let tracks: Record<string, RemoteDbEntry> | null = null;
     if (parsed.compact === 1 && parsed.compactTracks && typeof parsed.compactTracks === "object") {
       tracks = this.expandCompactTracks(parsed.compactTracks);
@@ -578,7 +591,7 @@ export class RemoteLibertyDbClient {
   shouldRefreshOnStartup(cooldownMs = DEFAULT_REFRESH_COOLDOWN_MS): boolean {
     if (this.state.activeCount === 0 || !this.state.fetchedAt) return true;
     const age = Date.now() - Date.parse(this.state.fetchedAt);
-    return !Number.isFinite(age) || age >= cooldownMs;
+    return !Number.isFinite(age) || age < 0 || age >= cooldownMs;
   }
 
   async refresh(
@@ -590,8 +603,12 @@ export class RemoteLibertyDbClient {
     updated: boolean;
     message: string;
   }> {
-    await this.hydrationPromise;
     const urlCheck = validateHttpsAudioUrl(url);
+    this.select(urlCheck.normalized ?? url);
+    const generation = ++this.generation;
+    const stale = { ok: false, updated: false, message: "Запрос заменён новым." };
+    await this.hydrationPromise;
+    if (generation !== this.generation) return stale;
     if (!urlCheck.valid || !urlCheck.normalized) {
       this.state.lastError = urlCheck.error || "Некорректный HTTPS URL удалённой базы.";
       await this.saveCache();
@@ -624,6 +641,7 @@ export class RemoteLibertyDbClient {
           throw new Error(`HTTP ${resp.status}`);
         }
         const raw = await resp.json();
+        if (generation !== this.generation) return stale;
         const validation = validateRemoteLibertyDb(raw);
         if (!validation.valid || !validation.payload) {
           throw new Error(validation.error || "Некорректная схема JSON.");
@@ -655,6 +673,7 @@ export class RemoteLibertyDbClient {
           message: `SpotifyLibertyDB v${validation.payload.schemaVersion} обновлена: ${validation.activeCount} проверенных замен.`,
         };
       } catch (err: unknown) {
+        if (generation !== this.generation) return stale;
         lastErr = err;
       }
     }

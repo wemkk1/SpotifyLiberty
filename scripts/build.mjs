@@ -7,6 +7,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const distDir = path.join(rootDir, "dist");
 
+const { version } = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+
 fs.mkdirSync(distDir, { recursive: true });
 
 await esbuild.build({
@@ -17,7 +19,7 @@ await esbuild.build({
   target: ["chrome120", "es2022"],
   outfile: path.join(distDir, "spotify-liberty.js"),
   banner: {
-    js: "/* SpotifyLiberty v1.0.0 | MIT License | Spicetify Extension */",
+    js: `/* SpotifyLiberty v${version} | MIT License | Spicetify Extension */`,
   },
   minify: false,
   sourcemap: false,

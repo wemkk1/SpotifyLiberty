@@ -27,6 +27,12 @@ export class EffectsManager {
   private lastTs = 0;
   private currentSnow: SnowSettings | null = null;
   private active = false;
+  private lastAppearance: AppearanceSettings | null = null;
+  private motionQuery =
+    typeof window !== "undefined" ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : undefined;
+  private onMotionChange = () => {
+    if (this.lastAppearance) this.apply(this.lastAppearance);
+  };
 
   private onResize = () => this.resizeCanvas();
   private onVisibility = () => this.handleVisibility();
@@ -35,6 +41,7 @@ export class EffectsManager {
     if (typeof window !== "undefined") {
       window.addEventListener("resize", this.onResize, { passive: true });
       document.addEventListener("visibilitychange", this.onVisibility);
+      this.motionQuery?.addEventListener("change", this.onMotionChange);
     }
   }
 
@@ -43,9 +50,8 @@ export class EffectsManager {
   }
 
   apply(appearance: AppearanceSettings): void {
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    this.lastAppearance = appearance;
+    const reducedMotion = this.motionQuery?.matches === true;
 
     const shouldRun =
       appearance.snow.enabled && !appearance.disableAllEffects && !reducedMotion;
@@ -108,15 +114,18 @@ export class EffectsManager {
 
   private resizeCanvas(): void {
     if (!this.canvas) return;
-    this.canvas.width = window.innerWidth;
-    this.canvas.height = window.innerHeight;
+    // Crisp flakes on HiDPI; capped at 2x to keep the fill cost bounded.
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    this.canvas.width = Math.round(window.innerWidth * dpr);
+    this.canvas.height = Math.round(window.innerHeight * dpr);
+    this.ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
   private syncFlakeCount(): void {
     if (!this.currentSnow || !this.canvas) return;
     const target = Math.max(5, Math.min(180, Math.round(this.currentSnow.intensity)));
-    const w = this.canvas.width || window.innerWidth || 1280;
-    const h = this.canvas.height || window.innerHeight || 720;
+    const w = window.innerWidth || 1280;
+    const h = window.innerHeight || 720;
 
     while (this.flakes.length < target) {
       this.flakes.push(this.createFlake(w, Math.random() * h));
@@ -150,12 +159,15 @@ export class EffectsManager {
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTs) / 1000));
     this.lastTs = now;
 
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
     const globalOpacity = Math.max(0.05, Math.min(1, this.currentSnow.opacity));
     const speedMul = this.currentSnow.speed;
 
     this.ctx.clearRect(0, 0, w, h);
+    this.ctx.fillStyle = this.ctx.strokeStyle = "#ffffff";
+    this.ctx.lineWidth = 1.2;
+    this.ctx.lineCap = "round";
 
     for (const f of this.flakes) {
       f.phase += dt * 1.4;
@@ -171,10 +183,22 @@ export class EffectsManager {
         f.x = -f.r;
       }
 
+      this.ctx.globalAlpha = f.alpha * globalOpacity;
       this.ctx.beginPath();
-      this.ctx.fillStyle = `rgba(255, 255, 255, ${(f.alpha * globalOpacity).toFixed(3)})`;
-      this.ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-      this.ctx.fill();
+      if (f.r < 2.6) {
+        this.ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        this.ctx.fill();
+        continue;
+      }
+      // Larger flakes are six-armed and turn slowly as they drift.
+      for (let arm = 0; arm < 3; arm++) {
+        const angle = f.phase * 0.25 + (arm * Math.PI) / 3;
+        const dx = Math.cos(angle) * f.r * 1.5;
+        const dy = Math.sin(angle) * f.r * 1.5;
+        this.ctx.moveTo(f.x - dx, f.y - dy);
+        this.ctx.lineTo(f.x + dx, f.y + dy);
+      }
+      this.ctx.stroke();
     }
 
     this.rafId = requestAnimationFrame((ts) => this.tick(ts));
@@ -185,6 +209,7 @@ export class EffectsManager {
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", this.onResize);
       document.removeEventListener("visibilitychange", this.onVisibility);
+      this.motionQuery?.removeEventListener("change", this.onMotionChange);
     }
   }
 }

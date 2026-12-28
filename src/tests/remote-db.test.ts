@@ -109,6 +109,12 @@ test("LibertyDbStore prioritizes user overrides and explicit disables over remot
 
   const store = new LibertyDbStore(storage, remote);
 
+  assert.equal(store.findReplacementForSpotifyTrack("5p2uCis4ErCQcVJbSXYnw9"), null);
+  const match = {spotifyId: "5p2uCis4ErCQcVJbSXYnw9", title: "ЧП", artists: [], duration: 315173};
+  store.catalog.rows = new Map([["999", match]]);
+  assert.equal(store.findReplacementForSpotifyTrack(match.spotifyId), null);
+  store.catalog.rows = new Map([["48591491", match]]);
+
   // 1. With no user override, resolves directly from remote SpotifyLibertyDB
   const fromRemote = store.findReplacementForSpotifyTrack("spotify:track:5p2uCis4ErCQcVJbSXYnw9");
   assert.ok(fromRemote);
@@ -142,4 +148,30 @@ test("LibertyDbStore prioritizes user overrides and explicit disables over remot
   // 3. User explicitly disables replacement for this Spotify ID -> MUST NOT fall back to remote DB!
   store.updateTrack(custom.id, { replacementEnabled: false });
   assert.equal(store.findReplacementForSpotifyTrack("5p2uCis4ErCQcVJbSXYnw9"), null);
+});
+
+test("failed source switch cannot reactivate the previous database", async () => {
+  const client = new RemoteLibertyDbClient(new MemoryStorage(), async url => {
+    if (url.startsWith("https://new.example/")) throw Error("offline");
+    return { ok: true, status: 200, json: async () => VALID_REMOTE_DB };
+  });
+  await client.refresh("https://old.example/list");
+  assert.equal(client.getAllEntries().length, 1);
+  assert.equal((await client.refresh("https://new.example/list")).ok, false);
+  assert.equal(client.getAllEntries().length, 0);
+});
+
+test("late response from an old source is ignored", async () => {
+  let resume!: () => void;
+  const wait = new Promise<void>(resolve => { resume = resolve; });
+  const client = new RemoteLibertyDbClient(new MemoryStorage(), async url => {
+    if (url.startsWith("https://old.example/")) await wait;
+    return { ok: true, status: 200, json: async () => VALID_REMOTE_DB };
+  });
+  const first = client.refresh("https://old.example/list");
+  await Promise.resolve();
+  await client.refresh("https://new.example/list");
+  resume();
+  assert.equal((await first).updated, false);
+  assert.equal(client.getState().url, "https://new.example/list");
 });

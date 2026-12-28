@@ -5,7 +5,7 @@ import manifest from "../../liberty-db/catalog.json";
 import { getCatalogTrack } from "../liberty-db/catalog";
 import { importLibertyDbJson } from "../liberty-db/importer";
 import { validateHttpsAudioUrl, validateCoverUrl } from "../liberty-db/parser";
-import { RemoteLibertyDbClient } from "../liberty-db/remote-db";
+import { DEFAULT_REMOTE_LIBERTY_DB_URL, RemoteLibertyDbClient } from "../liberty-db/remote-db";
 import { boundedText, safeAppearance } from "../liberty-db/security";
 import { DEFAULT_SETTINGS } from "../liberty-db/types";
 
@@ -54,7 +54,7 @@ test("bounded remote reads reject oversized data and a changed official manifest
   t.mock.method(globalThis, "fetch", async () => new Response("wrong digest"));
   await assert.rejects(boundedText("https://example.org/", 4), /размер/);
   const db = new RemoteLibertyDbClient();
-  const result = await db.refresh(DEFAULT_SETTINGS.remoteLibertyDbUrl, true);
+  const result = await db.refresh(DEFAULT_REMOTE_LIBERTY_DB_URL, true);
   assert.equal(result.ok, false);
   assert.match(result.message, /Хеш базы/);
   assert.equal(db.getState().activeCount, 0);
@@ -73,4 +73,23 @@ test("failed persistence rolls back changes to settings and imported tracks", ()
     tracks: [{ title: "Test", sourceType: "https_url", audioUrl: "https://example.org/song" }],
   }), /quota/);
   assert.deepEqual(store.getTracks(), []);
+});
+
+test("default and migrated settings refresh F_ckCensor without requesting the legacy index", async t => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    return new Response(JSON.stringify({ sources: [{ tracksStorages: [{ trackIds: [1] }] }] }));
+  });
+  for (const previous of [null, DEFAULT_REMOTE_LIBERTY_DB_URL]) {
+    const store = new LibertyDbStore({
+      getItem: key => previous && key === "spotify-liberty:liberty-db:v3"
+        ? JSON.stringify({ schemaVersion: 3, tracks: [], settings: { remoteLibertyDbUrl: previous } }) : null,
+      setItem: () => {},
+    });
+    assert.equal(store.getSettings().remoteLibertyDbUrl, DEFAULT_SETTINGS.remoteLibertyDbUrl);
+    assert.equal((await store.refreshRemoteDb(true)).ok, true);
+    assert.equal(store.catalog.rows.size, 1);
+  }
+  assert.deepEqual(calls, Array(2).fill("https://s3.spb.sprinthost.ru/s3-1030490/list_v2.json"));
 });

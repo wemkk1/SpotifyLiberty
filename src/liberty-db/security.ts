@@ -10,9 +10,10 @@ export function safeAppearance(input: Partial<AppearanceSettings> | undefined): 
     return typeof value === "string" && /^#[a-f0-9]{6}$/i.test(value) ? value : d.palette[key];
   };
   return {
+    interfaceStyle: p.interfaceStyle === "expressive" ? "expressive" : "classic",
     palette: { bg: color("bg"), surface: color("surface"), text: color("text"), subtext: color("subtext"), accent: color("accent") },
     fontPreset: p.fontPreset && ["default","unbounded","google-sans-flex","rubik","inter","lato","minecraft-pixel","jetbrains-mono","custom"].includes(p.fontPreset) ? p.fontPreset : d.fontPreset,
-    themePreset: p.themePreset && ["spotify-default","amoled-dark","midnight-blue","graphite","warm-charcoal","light","custom"].includes(p.themePreset) ? p.themePreset : d.themePreset,
+    themePreset: p.themePreset && ["spotify-default","amoled-dark","midnight-blue","graphite","warm-charcoal","light","new-year","custom"].includes(p.themePreset) ? p.themePreset : d.themePreset,
     customFontName: typeof p.customFontName === "string" ? p.customFontName.slice(0,128) : null,
     customFontKey: typeof p.customFontKey === "string" && /^font_[a-z0-9]+$/.test(p.customFontKey) ? p.customFontKey : null,
     fontSizePx: number(p.fontSizePx,12,18,d.fontSizePx),

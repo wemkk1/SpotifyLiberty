@@ -124,11 +124,17 @@ class MockSpotify implements SpotifyPlayerAdapter {
   }
 }
 
+function playbackStore() {
+  const store = new LibertyDbStore(new MemoryStorage());
+  store.catalog.rows = new Map([["1", {spotifyId: SP_ID_A, title: "Test", artists: [], duration: 0}]]);
+  return store;
+}
+
 const SP_ID_A = "4cOdK2wGLETKBW3PvgPWqT";
 const SP_ID_B = "111111111111111111111a";
 
 test("parallel replacement follows native playback and releases mute on track changes", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.importSnapshot({ schemaVersion: 3, tracks: [{
     id: "parallel", title: "Sample", artist: "Artist", sourceType: "https_url",
     audioUrl: "https://example.com/audio.mp3", spotifyTrackId: SP_ID_A,
@@ -175,7 +181,7 @@ test("parallel replacement follows native playback and releases mute on track ch
 });
 
 test("parallel source failure restores native playback and releases mute", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.importSnapshot({ schemaVersion: 3, tracks: [{
     id: "failure", title: "Sample", sourceType: "https_url",
     audioUrl: "https://example.com/audio.mp3", spotifyTrackId: SP_ID_A,
@@ -195,7 +201,7 @@ test("parallel source failure restores native playback and releases mute", async
 });
 
 test("rapid track switch cancels stale async replacement load and prevents double audio", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.addTrack({
     spotifyTrackId: SP_ID_A,
     title: "Track A",
@@ -245,7 +251,7 @@ test("rapid track switch cancels stale async replacement load and prevents doubl
 });
 
 test("natural end respects Repeat One and advances Spotify otherwise", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.addTrack({
     spotifyTrackId: SP_ID_A,
     title: "Track A",
@@ -293,7 +299,7 @@ test("natural end respects Repeat One and advances Spotify otherwise", async () 
 });
 
 test("source error falls back to Spotify without infinite retry loop", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.addTrack({
     spotifyTrackId: SP_ID_A,
     title: "Missing File",
@@ -335,7 +341,7 @@ test("source error falls back to Spotify without infinite retry loop", async () 
 });
 
 test("disabling replacement mid-playback stops custom audio and resumes Spotify", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   const rec = store.addTrack({
     spotifyTrackId: SP_ID_A,
     title: "Track A",
@@ -375,7 +381,7 @@ test("disabling replacement mid-playback stops custom audio and resumes Spotify"
 });
 
 test("personal library plays tracks sequentially and yields if Spotify resumes", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   const t1 = store.addTrack({
     spotifyTrackId: null,
     title: "Song 1",
@@ -441,7 +447,7 @@ test("personal library plays tracks sequentially and yields if Spotify resumes",
 });
 
 test("pressing Play on a paused replaced track triggers replacement via onSpotifyPlayPause without double audio", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.addTrack({
     spotifyTrackId: SP_ID_A,
     spotifyMatchStatus: "verified",
@@ -486,7 +492,7 @@ test("pressing Play on a paused replaced track triggers replacement via onSpotif
 });
 
 test("switchQuality switches source mid-playback preserving position and pause state without double audio", async () => {
-  const store = new LibertyDbStore(new MemoryStorage());
+  const store = playbackStore();
   store.addTrack({
     spotifyTrackId: SP_ID_A,
     spotifyMatchStatus: "verified",

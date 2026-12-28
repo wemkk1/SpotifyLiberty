@@ -128,6 +128,11 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
     label: "Светлая",
     palette: { bg: "#f4f5f7", surface: "#ffffff", text: "#111827", subtext: "#4b5563", accent: "#15803d" },
   },
+  {
+    id: "new-year",
+    label: "Новогодняя",
+    palette: { bg: "#0c1a16", surface: "#142821", text: "#f6f1e4", subtext: "#b4c4b8", accent: "#f2b84b" },
+  },
 ];
 
 export const ACCENT_SWATCHES = [
@@ -291,6 +296,7 @@ export class AppearanceManager {
     const noBlur = settings.disableAllEffects || !settings.backdropBlur;
     document.body.classList.toggle("sl-no-transitions", noTransitions);
     document.body.classList.toggle("sl-no-blur", noBlur);
+    document.body.classList.toggle("sl-m3e", settings.interfaceStyle === "expressive");
 
     // 2. Load Google Font or Custom FontFace
     let activeFontStack = "";
@@ -437,6 +443,6 @@ export class AppearanceManager {
   destroy(): void {
     document.getElementById(FONT_LINK_ID)?.remove();
     document.getElementById(THEME_STYLE_ID)?.remove();
-    document.body.classList.remove("sl-no-transitions", "sl-no-blur");
+    document.body.classList.remove("sl-no-transitions", "sl-no-blur", "sl-m3e");
   }
 }

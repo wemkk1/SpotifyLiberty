@@ -1,3 +1,4 @@
+import { searchSpotifyId } from "../../liberty-db/spotify-map";
 import { DEFAULT_SETTINGS } from "../../liberty-db/types";
 import { getCatalogTrack, isCensoredReplacement } from "../../liberty-db/catalog";
 import { trackCover, hasReport } from "./track-cover";
@@ -138,16 +139,30 @@ function recordToDraft(r: LibertyTrackRecord): FormDraft {
   };
 }
 
+function toggleState(el: HTMLElement): string | boolean | null {
+  return el instanceof HTMLInputElement ? el.checked : el.getAttribute(el.classList.contains("sl-tab") ? "aria-selected" : "aria-pressed");
+}
+
+function setToggleState(el: HTMLElement, state: string | boolean | null): void {
+  if (el instanceof HTMLInputElement) el.checked = Boolean(state);
+  else el.setAttribute(el.classList.contains("sl-tab") ? "aria-selected" : "aria-pressed", String(state));
+}
+
 export class LibertyPanel {
   private store: LibertyDbStore;
   private engine: PlaybackEngine;
   private spotifyCatalog = new SpicetifyCatalogClient();
+  private returnFocus: HTMLElement | null = null;
   private overlay: HTMLDivElement | null = null;
   private activeTab: PanelTab = "replacements";
   private searchQuery = "";
   private markedOnly = false;
+  private showSaved = false;
   private replacementPage = 0;
   private renderedTab?: PanelTab;
+  private renderedForm = false;
+  private renderQueued = false;
+  private renderedToggles: Array<string | boolean | null> = [];
   private librarySort: LibrarySort = "newest";
   private draft: FormDraft | null = null;
   private statusMessage: { ok: boolean; text: string } | null = null;
@@ -161,6 +176,44 @@ export class LibertyPanel {
   constructor(store: LibertyDbStore, engine: PlaybackEngine) {
     this.store = store;
     this.engine = engine;
+  }
+
+  private focusables(): HTMLElement[] {
+    return Array.from(
+      this.overlay?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary'
+      ) ?? []
+    ).filter((el) => el.offsetParent !== null);
+  }
+
+  /** Ties every visual .sl-label to its control so screen readers announce it. */
+  private linkLabels(root: HTMLElement): void {
+    root.querySelectorAll<HTMLElement>(".sl-field").forEach((field, i) => {
+      const label = field.querySelector<HTMLLabelElement>("label.sl-label");
+      const control = field.querySelector<HTMLElement>("input, select, textarea");
+      if (!label || !control || label.contains(control)) return;
+      control.id ||= `sl-field-${i}`;
+      label.htmlFor = control.id;
+    });
+    root.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach((range) => {
+      const min = Number(range.min), max = Number(range.max);
+      const paint = () => {
+        const at = (v: number) => (v - min) / (max - min);
+        // The 4px handle travels 4px less than the track; signed ranges fill from zero.
+        const css = (r: number) => `calc(${r * 100}% + ${2 - r * 4}px)`;
+        const pos = at(Number(range.value)), zero = min < 0 ? at(0) : 0;
+        range.style.setProperty("--pos", css(pos));
+        range.style.setProperty("--from", css(Math.min(pos, zero)));
+        range.style.setProperty("--to", css(Math.max(pos, zero)));
+      };
+      const label = range.closest(".sl-field")?.querySelector(".sl-label");
+      range.addEventListener("input", () => {
+        paint();
+        // The setting itself is saved on release; the last number in the label follows the handle.
+        if (label) label.textContent = label.textContent!.replace(/[-+]?[\d.]+(?=\D*$)/, label.textContent!.endsWith("%") && max <= 1 ? String(Math.round(Number(range.value) * 100)) : range.value);
+      });
+      paint();
+    });
   }
 
   isOpen(): boolean {
@@ -179,7 +232,9 @@ export class LibertyPanel {
       this.draft = draft;
     }
 
+    const opening = !this.overlay;
     if (!this.overlay) {
+      this.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       this.overlay = document.createElement("div");
       this.overlay.className = "sl-overlay";
       this.overlay.addEventListener("sl-mark", () => {
@@ -189,7 +244,8 @@ export class LibertyPanel {
       this.overlay.setAttribute("aria-modal", "true");
       this.overlay.setAttribute("aria-label", "SpotifyLiberty — управление заменами, оформлением и библиотекой");
       this.overlay.addEventListener("click", (e) => {
-        if (e.target === this.overlay) this.close();
+        // An unsaved form must not vanish because of a stray click.
+        if (e.target === this.overlay && !this.draft) this.close();
       });
       document.body.appendChild(this.overlay);
 
@@ -202,23 +258,33 @@ export class LibertyPanel {
           } else {
             this.close();
           }
+        } else if (e.key === "Tab" && this.overlay) {
+          const items = this.focusables();
+          if (!items.length) return;
+          const index = items.indexOf(document.activeElement as HTMLElement);
+          const leaving = e.shiftKey ? index <= 0 : index === -1 || index === items.length - 1;
+          if (leaving) {
+            e.preventDefault();
+            items[e.shiftKey ? items.length - 1 : 0].focus();
+          }
         }
       };
       window.addEventListener("keydown", this.keyHandler);
 
       this.unsubStore = this.store.subscribe(() => {
-        if (!this.draft) this.render();
+        if (!this.draft) this.queueRender();
       });
       let lastStatus = "";
       this.unsubEngine = this.engine.subscribe((state) => {
         const status = JSON.stringify([state.mode,state.isPlaying,state.activeRecord?.id,state.error,state.activeQuality?.variant.url]);
         if (lastStatus === status) return;
         lastStatus = status;
-        if (!this.draft && this.activeTab !== "appearance") this.render();
+        if (!this.draft && this.activeTab !== "appearance") this.queueRender();
       });
     }
 
     this.render();
+    if (opening) this.overlay.querySelector<HTMLElement>('.sl-tab[aria-selected="true"]')?.focus();
   }
 
   close(): void {
@@ -232,8 +298,17 @@ export class LibertyPanel {
       window.removeEventListener("keydown", this.keyHandler);
       this.keyHandler = null;
     }
-    this.overlay?.remove();
+    const overlay = this.overlay;
     this.overlay = null;
+    if (overlay && typeof overlay.animate === "function" && !document.body.classList.contains("sl-no-transitions") && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      overlay.inert = true;
+      overlay.firstElementChild?.animate({ scale: 0.96 }, 150);
+      overlay.animate({ opacity: 0 }, { duration: 150, fill: "forwards" }).onfinish = () => overlay.remove();
+    } else {
+      overlay?.remove();
+    }
+    if (this.returnFocus?.isConnected) this.returnFocus.focus();
+    this.returnFocus = null;
   }
 
   async recheckRecord(recordId: string): Promise<void> {
@@ -334,15 +409,54 @@ export class LibertyPanel {
     return stats;
   }
 
+  /**
+   * New nodes have no previous style, so controls enter the page in their old state and then switch.
+   * It must happen before focus is restored: focus() computes the style and would cancel the transition.
+   */
+  private mount(modal: HTMLElement, sameView: boolean): void {
+    const tabs = Array.from(modal.querySelectorAll<HTMLElement>(".sl-tab"));
+    const items = [...tabs, ...modal.querySelectorAll<HTMLElement>('.sl-btn[aria-pressed], .sl-swatch[aria-pressed], input[type="checkbox"]')];
+    // Compared with the previous render, because a clicked checkbox has already changed by now.
+    const before = this.overlay!.firstChild ? this.renderedToggles : [];
+    this.renderedToggles = items.map(toggleState);
+    const count = sameView && items.length === before.length ? items.length : tabs.length;
+    const changed = items.slice(0, count)
+      .map((el, i) => ({ el, from: before[i], to: toggleState(el) }))
+      .filter((c) => c.from !== undefined && c.from !== c.to);
+    for (const c of changed) setToggleState(c.el, c.from);
+    this.overlay!.replaceChildren(modal);
+    if (changed.length) void this.overlay!.offsetWidth;
+    for (const c of changed) setToggleState(c.el, c.to);
+  }
+
+  /** One setting notifies several times; a second render would cut off the animation of the first. */
+  private queueRender(): void {
+    if (this.renderQueued) return;
+    this.renderQueued = true;
+    queueMicrotask(() => { if (this.renderQueued && !this.draft) this.render(); });
+  }
+
   private render(): void {
+    this.renderQueued = false;
     if (!this.overlay) return;
+    const active = document.activeElement;
+    const caret = active instanceof HTMLInputElement && active.type === "search" ? [active.selectionStart, active.selectionEnd] : null;
+    const opening = !this.overlay.firstChild;
+    const previousTab = this.renderedTab;
+    const sameForm = this.renderedForm === Boolean(this.draft);
+    this.renderedForm = Boolean(this.draft);
     const prevFocusId =
       document.activeElement instanceof HTMLElement ? document.activeElement.getAttribute("data-sl-focus") : null;
 
+    // Re-rendering replaces the DOM: remember which control had focus by its position.
+    const sameView = this.renderedTab === this.activeTab;
+    const focusIndex = this.focusables().indexOf(document.activeElement as HTMLElement);
+
     const scrollTop = this.renderedTab === this.activeTab ? this.overlay.querySelector(".sl-body")?.scrollTop ?? 0 : 0;
     this.renderedTab = this.activeTab;
+    const settings = this.store.getSettings();
     const modal = document.createElement("div");
-    modal.className = "sl-modal";
+    modal.className = settings.appearance.themePreset === "new-year" ? "sl-modal sl-festive" : "sl-modal";
 
     const header = document.createElement("div");
     header.className = "sl-header";
@@ -356,7 +470,6 @@ export class LibertyPanel {
     titleGroup.appendChild(h2);
 
     const engState = this.engine.getState();
-    const settings = this.store.getSettings();
     const badge = document.createElement("span");
     badge.className = settings.globalReplacementsEnabled ? "sl-badge" : "sl-badge sl-badge-muted";
     badge.textContent =
@@ -387,7 +500,7 @@ export class LibertyPanel {
     const tabDefs: Array<{ id: PanelTab; label: string }> = [
       {
         id: "replacements",
-        label: `Замены (${extra.length + this.store.getRemoteDb().getState().activeCount})`,
+        label: settings.remoteLibertyDbUrl === DEFAULT_SETTINGS.remoteLibertyDbUrl ? "Каталог" : `Замены (${extra.length + this.store.getRemoteDb().getState().activeCount})`,
       },
       { id: "library", label: `Личная библиотека (${this.store.getLibraryTracks().length})` },
       { id: "appearance", label: "Оформление" },
@@ -400,7 +513,11 @@ export class LibertyPanel {
       btn.type = "button";
       btn.className = "sl-tab";
       btn.setAttribute("role", "tab");
+      btn.id = `sl-tab-${t.id}`;
+      btn.setAttribute("aria-controls", "sl-panel");
       btn.setAttribute("aria-selected", String(this.activeTab === t.id));
+      btn.setAttribute("data-sl-focus", `tab-${t.id}`);
+      btn.tabIndex = this.activeTab === t.id ? 0 : -1;
       btn.textContent = t.label;
       btn.onclick = () => {
         this.activeTab = t.id;
@@ -410,15 +527,38 @@ export class LibertyPanel {
       };
       tabs.appendChild(btn);
     }
+    tabs.onkeydown = (e) => {
+      const items = Array.from(tabs.querySelectorAll<HTMLButtonElement>(".sl-tab"));
+      const at = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: items.length - 1 }[e.key];
+      if (at < 0 || next === undefined) return;
+      e.preventDefault();
+      const target = items[(next + items.length) % items.length];
+      target.focus();
+      target.click();
+    };
     modal.appendChild(tabs);
 
     const body = document.createElement("div");
     body.className = "sl-body";
     body.setAttribute("role", "tabpanel");
+    if (opening) {
+      modal.classList.add("sl-opening");
+    } else if (!sameView || !sameForm) {
+      // The new view arrives from the side of its tab; a form opens from the right and closes back.
+      const order = tabDefs.map((t) => t.id);
+      const forward = sameView ? Boolean(this.draft) : order.indexOf(this.activeTab) > order.indexOf(previousTab!);
+      body.classList.add("sl-enter");
+      body.style.setProperty("--sl-from", forward ? "32px" : "-32px");
+    }
+    body.id = "sl-panel";
+    body.setAttribute("aria-labelledby", `sl-tab-${this.activeTab}`);
+    body.setAttribute("aria-label", tabDefs.find((t) => t.id === this.activeTab)?.label ?? "");
 
     if (engState.error) {
       const errBox = document.createElement("div");
       errBox.className = "sl-error-box";
+      errBox.setAttribute("role", "alert");
       errBox.style.display = "flex";
       errBox.style.justifyContent = "space-between";
       errBox.style.alignItems = "center";
@@ -455,6 +595,7 @@ export class LibertyPanel {
     } else if (this.statusMessage) {
       const box = document.createElement("div");
       box.className = this.statusMessage.ok ? "sl-ok-box" : "sl-error-box";
+      box.setAttribute("role", this.statusMessage.ok ? "status" : "alert");
       box.textContent = this.statusMessage.text;
       body.appendChild(box);
     }
@@ -474,14 +615,20 @@ export class LibertyPanel {
     }
 
     modal.appendChild(body);
-    this.overlay.innerHTML = "";
-    this.overlay.appendChild(modal);
+    this.linkLabels(modal);
+    this.mount(modal, sameView && sameForm);
     if (!this.draft && prevFocusId === null) body.scrollTop = scrollTop;
 
     if (prevFocusId) {
-      const el = this.overlay.querySelector<HTMLElement>(`[data-sl-focus="${prevFocusId}"]`);
-      el?.focus();
+      const el = this.overlay.querySelector<HTMLElement>(`[data-sl-focus="${CSS.escape(prevFocusId)}"]`);
+      el?.focus({ preventScroll: true });
+    } else if (focusIndex >= 0) {
+      const items = this.focusables();
+      const target = sameView ? items[Math.min(focusIndex, items.length - 1)] : items[0];
+      target?.focus({ preventScroll: true });
     }
+    const focused = document.activeElement;
+    if (caret && focused instanceof HTMLInputElement && focused.type === "search") focused.setSelectionRange(caret[0], caret[1]);
   }
 
   private renderReplacementsTab(body: HTMLElement): void {
@@ -505,6 +652,7 @@ export class LibertyPanel {
     search.type = "search";
     search.className = "sl-input sl-input-grow";
     search.placeholder = "Поиск по названию, исполнителю или Spotify Track ID…";
+    search.setAttribute("aria-label", search.placeholder);
     search.value = this.searchQuery;
     search.setAttribute("data-sl-focus", "search-replacements");
     search.oninput = () => {
@@ -579,7 +727,22 @@ export class LibertyPanel {
 
     const remoteHead = document.createElement("strong");
     remoteHead.style.fontSize = "13px";
-    remoteHead.textContent = `SpotifyLibertyDB · ${remoteState.activeCount.toLocaleString("ru-RU")} записей`;
+    const official = settings.remoteLibertyDbUrl === DEFAULT_SETTINGS.remoteLibertyDbUrl;
+    const catalog = this.store.catalog;
+    const indexed = this.store.getRemoteDb().getAllEntries();
+    const primary: typeof indexed = [];
+    const browse = official && !this.showSaved && !this.markedOnly && catalog.rows.size > 0;
+    const cachedTitles = new Map<NonNullable<ReturnType<typeof catalog.lookup>>, typeof indexed[number]>();
+    for (const entry of indexed) {
+      const row = official && catalog.lookup(entry);
+      if (!row) continue;
+
+      if (!cachedTitles.has(row)) cachedTitles.set(row, entry);
+      primary.push(entry);
+    }
+    remoteHead.textContent = official
+      ? `F_ckCensor · ${catalog.rows.size.toLocaleString("ru-RU")} записей${catalog.mirror ? " · зеркало GitHub" : ""}`
+      : `Сторонняя база · ${indexed.length} записей`;
     remoteInfo.appendChild(remoteHead);
 
     const remoteSub = document.createElement("div");
@@ -587,10 +750,12 @@ export class LibertyPanel {
     const updatedStr = remoteState.fetchedAt
       ? new Date(remoteState.fetchedAt).toLocaleString("ru-RU")
       : "ещё не загружалась";
-    remoteSub.textContent = `Обновлено ${updatedStr} · ✎ Нажмите карандаш, чтобы отметить цензуру в Spotify`;
+    remoteSub.textContent = official
+      ? `Со Spotify ID — ${[...catalog.rows.values()].filter(r => r.spotifyId).length} · совпадений в кеше ${primary.length} · ${catalog.failed ? "Ошибка обновления" : catalog.updated ? "Обновлено " + new Date(catalog.updated).toLocaleString("ru-RU") : "Каталог ещё не загружен"}`
+      : `Обновлено ${updatedStr}`;
     remoteInfo.appendChild(remoteSub);
 
-    if (remoteState.lastError) {
+    if (!official && remoteState.lastError) {
       const errHint = document.createElement("div");
       errHint.className = "sl-hint";
       errHint.style.color = "#fca5a5";
@@ -607,7 +772,7 @@ export class LibertyPanel {
     refreshDbBtn.textContent = "Обновить базу";
     refreshDbBtn.onclick = async () => {
       this.busy = true;
-      this.statusMessage = { ok: true, text: "Обновление SpotifyLibertyDB…" };
+      this.statusMessage = { ok: true, text: "Обновление каталога…" };
       this.render();
       try {
         const res = await this.store.refreshRemoteDb(true);
@@ -617,6 +782,18 @@ export class LibertyPanel {
         this.render();
       }
     };
+    if (official && catalog.rows.size) {
+      const switchView = document.createElement("button");
+      switchView.className = "sl-btn sl-btn-sm";
+      switchView.textContent = browse ? "Замены F_ckCensor" : "Открыть F_ckCensor";
+      switchView.onclick = () => {
+        this.showSaved = browse;
+        this.markedOnly = false;
+        this.replacementPage = 0;
+        this.render();
+      };
+      remoteRow.appendChild(switchView);
+    }
     remoteRow.appendChild(refreshDbBtn);
     remoteCard.appendChild(remoteRow);
     body.appendChild(remoteCard);
@@ -694,7 +871,7 @@ export class LibertyPanel {
     }
 
     const q = this.searchQuery.trim().toLowerCase();
-    const localList = this.store.getReplacements().filter((r) => {
+    const localList = browse ? [] : this.store.getReplacements().filter((r) => {
       if (this.markedOnly && !hasReport(r.spotifyTrackId)) return false;
       if (!q) return true;
       return (
@@ -710,33 +887,45 @@ export class LibertyPanel {
         .map((t) => t.spotifyTrackId)
         .filter((x): x is string => Boolean(x))
     );
-    const official = this.store.getRemoteDb().getState().url === DEFAULT_SETTINGS.remoteLibertyDbUrl;
-    const remoteList = this.store
-      .getRemoteDb()
-      .getAllEntries()
+    const remoteList = browse ? [] : primary
       .filter((e) => !localSpIds.has(e.spotifyTrackId) && (!this.markedOnly || hasReport(e.spotifyTrackId) || (official && isCensoredReplacement(e.spotifyTrackId))))
       .filter((e) => {
         if (!q) return true;
+        const row = official ? catalog.lookup(e) : undefined;
         return (
+          row?.title.toLowerCase().includes(q) ||
+          row?.artists.join(", ").toLowerCase().includes(q) ||
           e.title.toLowerCase().includes(q) ||
           e.artists.join(", ").toLowerCase().includes(q) ||
           e.spotifyTrackId.toLowerCase().includes(q)
         );
       });
 
-    if (localList.length === 0 && remoteList.length === 0) {
+    const numericMatch = catalog.rows.get(q);
+    const metadataRows = browse ? (numericMatch ? [numericMatch] : [...catalog.rows.values()]).map(row => {
+      const cached = cachedTitles.get(row);
+      if (cached) {
+        row.title ||= cached.title;
+        if (!row.artists.length) row.artists = cached.artists;
+      }
+      return row;
+    }).filter(row =>
+      (row.title || row.spotifyId || row.editions) && (!q || numericMatch || [row.title, ...row.artists, row.spotifyId, ...(row.editions?.map(t => t.id) ?? [])].join(" ").toLowerCase().includes(q))
+    ) : [];
+    if (!localList.length && !remoteList.length && !metadataRows.length) {
       const empty = document.createElement("div");
       empty.className = "sl-empty";
       empty.textContent = this.markedOnly && !q ? "Пока нет отметок. Наведите курсор на обложку и нажмите ✎." : q
         ? "По запросу ничего не найдено."
-        : "Замен пока нет. Нажмите «Обновить базу» (SpotifyLibertyDB) или «+ Добавить».";
+        : "Замен пока нет. Нажмите «Обновить базу» или «+ Добавить».";
       body.appendChild(empty);
       return;
     }
 
     const listEl = document.createElement("div");
     listEl.className = "sl-track-list";
-    const total = localList.length + remoteList.length;
+    const total = localList.length + remoteList.length + metadataRows.length;
+    if (browse && !q) remoteSub.prepend(`Доступно в каталоге — ${total} · `);
     const pageSize = 120;
     const pages = Math.ceil(total / pageSize);
     this.replacementPage = Math.min(this.replacementPage, pages - 1);
@@ -764,6 +953,73 @@ export class LibertyPanel {
       return row;
     };
     if (pages > 1) body.appendChild(navigation());
+    for (const row of metadataRows.slice(start, end)) {
+      const item = document.createElement("div");
+      item.className = "sl-track-row";
+      item.append(trackCover(row.spotifyId || null, row.title, null, official));
+      const info = document.createElement("div");
+      info.className = "sl-track-info";
+      const title = document.createElement("div");
+      title.className = "sl-track-title";
+      title.textContent = row.title || row.spotifyId || "Несколько изданий";
+      const sub = document.createElement("div");
+      sub.className = "sl-track-sub";
+      sub.textContent = [row.artists.join(", "), row.duration ? formatDuration(row.duration) : "",
+        row.spotifyId ? "Spotify · " + row.spotifyId : row.editions ? "Несколько изданий" : "Нет Spotify ID"].filter(Boolean).join(" · ");
+      info.append(title, sub);
+      const attach = document.createElement("button");
+      attach.className = "sl-btn sl-btn-sm";
+      attach.textContent = "Привязать файл";
+      item.append(info);
+      const edition = document.createElement("select");
+      if (row.editions) {
+        edition.className = "sl-select";
+        edition.setAttribute("aria-label", "Издание Spotify");
+        edition.style.maxWidth = "35%";
+        edition.add(new Option("Выбрать издание", ""));
+        for (const t of row.editions) {
+          edition.add(new Option([t.title, t.durationMs ? formatDuration(t.durationMs) : "", t.id].join(" · "), t.id));
+        }
+        attach.disabled = true;
+        edition.onchange = () => { attach.disabled = !edition.value; };
+        item.append(edition);
+      }
+      attach.onclick = () => {
+        const selected = row.editions?.find(t => t.id === edition.value);
+        const id = selected?.id || row.spotifyId;
+        const draft = makeEmptyDraft(false, id || undefined);
+        draft.title = selected?.title || row.title;
+        draft.artist = (selected?.artists ?? row.artists).join(", ");
+        draft.replacementEnabled = !!id && !localSpIds.has(id);
+        this.draft = draft;
+        this.statusMessage = null;
+        this.render();
+      };
+      if (!row.editions && !row.spotifyId && row.title && row.artists.length && row.duration) {
+        const resolve = document.createElement("button");
+        resolve.className = "sl-btn sl-btn-sm";
+        resolve.textContent = "Найти в Spotify";
+        resolve.disabled = this.busy;
+        resolve.onclick = async () => {
+          this.busy = true;
+          resolve.disabled = true;
+          resolve.textContent = "Поиск…";
+          try {
+            const id = await searchSpotifyId(row, this.spotifyCatalog);
+            if (id && [...this.store.catalog.rows.values()].includes(row)) this.store.catalog.indexMatch(row);
+            this.statusMessage = { ok: !!id, text: id ? "Найден Spotify ID · " + id : "Нет однозначного совпадения. Проверьте версию трека." };
+          } catch {
+            this.statusMessage = { ok: false, text: "Поиск Spotify недоступен. Повторите позже." };
+          } finally {
+            this.busy = false;
+            this.render();
+          }
+        };
+        item.append(resolve);
+      }
+      item.append(attach);
+      listEl.append(item);
+    }
     const visibleLocal = localList.slice(start, end);
     for (const rec of visibleLocal) {
       listEl.appendChild(this.renderTrackRow(rec, "replacements"));
@@ -779,13 +1035,14 @@ export class LibertyPanel {
       info.className = "sl-track-info";
       const t = document.createElement("div");
       t.className = "sl-track-title";
-      t.textContent = entry.title;
+      const metadata = official ? catalog.lookup(entry) : undefined;
+      t.textContent = metadata?.title || entry.title;
       t.title = entry.spotifyUri;
       info.appendChild(t);
 
       const s = document.createElement("div");
       s.className = "sl-track-sub";
-      s.textContent = entry.artists.join(", ") + (entry.album ? ` • ${entry.album}` : "");
+      s.textContent = (metadata?.artists.length ? metadata.artists : entry.artists).join(", ") + (entry.album ? ` • ${entry.album}` : "");
       info.appendChild(s);
 
       const meta = document.createElement("div");
@@ -866,6 +1123,7 @@ export class LibertyPanel {
     search.type = "search";
     search.className = "sl-input sl-input-grow";
     search.placeholder = "Поиск по личной библиотеке…";
+    search.setAttribute("aria-label", search.placeholder);
     search.value = this.searchQuery;
     search.setAttribute("data-sl-focus", "search-library");
     search.oninput = () => {
@@ -1162,6 +1420,25 @@ export class LibertyPanel {
     fontCard.appendChild(fontActions);
     body.appendChild(fontCard);
 
+    // Interface style of the Spotify shell
+    const styleCard = document.createElement("div");
+    styleCard.className = "sl-card";
+    const sTitle = document.createElement("strong");
+    sTitle.textContent = "Интерфейс Spotify";
+    const styleRow = document.createElement("div");
+    styleRow.className = "sl-toolbar";
+    for (const [id, label] of [["classic", "Классика Spotify"], ["expressive", "Material 3 Expressive"]] as const) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = ap.interfaceStyle === id ? "sl-btn sl-btn-primary sl-btn-sm" : "sl-btn sl-btn-sm";
+      b.setAttribute("aria-pressed", String(ap.interfaceStyle === id));
+      b.textContent = label;
+      b.onclick = () => this.store.updateAppearance({ interfaceStyle: id });
+      styleRow.appendChild(b);
+    }
+    styleCard.append(sTitle, styleRow);
+    body.prepend(styleCard);
+
     // 3. Themes & Accent Color Card
     const themeCard = document.createElement("div");
     themeCard.className = "sl-card";
@@ -1175,9 +1452,19 @@ export class LibertyPanel {
       const b = document.createElement("button");
       b.type = "button";
       b.className = ap.themePreset === tp.id ? "sl-btn sl-btn-primary sl-btn-sm" : "sl-btn sl-btn-sm";
+      b.setAttribute("aria-pressed", String(ap.themePreset === tp.id));
       b.textContent = tp.label;
       b.onclick = () => {
-        this.store.updateAppearance({ themePreset: tp.id, palette: { ...tp.palette } });
+        this.store.updateAppearance({
+          themePreset: tp.id,
+          palette: { ...tp.palette },
+          // The holiday theme brings snow along and takes it away again.
+          ...(tp.id === "new-year"
+            ? { snow: { ...ap.snow, enabled: true } }
+            : ap.themePreset === "new-year"
+              ? { snow: { ...ap.snow, enabled: false } }
+              : {}),
+        });
       };
       presetRow.appendChild(b);
     }
@@ -1597,6 +1884,41 @@ export class LibertyPanel {
       }
     };
     spRow.appendChild(spInput);
+    if (this.store.getSettings().remoteLibertyDbUrl === DEFAULT_SETTINGS.remoteLibertyDbUrl) {
+      spInput.placeholder = "Spotify ID, URI, ссылка или числовой ID Яндекса";
+      const convert = document.createElement("button");
+      convert.className = "sl-btn sl-btn-sm";
+      convert.type = "button";
+      convert.textContent = "Найти Spotify ID";
+      convert.onclick = async () => {
+        const key = draft.spotifyInput.trim();
+        const row = this.store.catalog.rows.get(key);
+        if (!row) {
+          this.statusMessage = { ok: false, text: "Укажите числовой ID из загруженного каталога F_ckCensor." };
+          this.render();
+          return;
+        }
+        convert.disabled = true;
+        try {
+          const id = await searchSpotifyId(row, this.spotifyCatalog);
+          if (id && this.store.catalog.rows.get(key) === row) this.store.catalog.indexMatch(row);
+          if (this.draft !== draft || draft.spotifyInput.trim() !== key) return;
+          if (id) {
+            draft.spotifyInput = id;
+            draft.title ||= row.title;
+            draft.artist ||= row.artists.join(", ");
+            draft.replacementEnabled = !this.store.getTracks().some(t => t.spotifyTrackId === id);
+          }
+          this.statusMessage = { ok: !!id, text: id ? "Проверьте привязку перед сохранением · " + id
+            : row.editions ? "Несколько изданий. Найдите этот ID в каталоге и выберите издание." : "Однозначное совпадение не найдено." };
+        } catch {
+          this.statusMessage = { ok: false, text: "Ошибка поиска Spotify." };
+        } finally {
+          if (this.draft === draft) this.render();
+        }
+      };
+      spRow.append(convert);
+    }
 
     const useCurBtn = document.createElement("button");
     useCurBtn.type = "button";
@@ -1773,7 +2095,7 @@ export class LibertyPanel {
       if (isYandexTrackId(draft.spotifyInput.trim())) {
         this.statusMessage = {
           ok: false,
-          text: "Числовой ID не является Spotify Track ID. Укажите 22-символьный Spotify Track ID, URI или ссылку open.spotify.com/track/…",
+          text: "Сначала сопоставьте числовой ID с треком Spotify или укажите ссылку Spotify.",
         };
         this.render();
         return;
@@ -1925,12 +2247,12 @@ export class LibertyPanel {
     const remoteCard = document.createElement("div");
     remoteCard.className = "sl-card";
     const remoteTitle = document.createElement("strong");
-    remoteTitle.textContent = "Централизованная база SpotifyLibertyDB";
+    remoteTitle.textContent = "Каталог замен";
     remoteCard.appendChild(remoteTitle);
     const remoteHint = document.createElement("div");
     remoteHint.className = "sl-hint";
     remoteHint.textContent =
-      "Основная база проверенных замен загружается автоматически из SpotifyLibertyDB по Spotify Track ID. Для конвертации сторонних каталогов используется отдельный скрипт scripts/convert-ym-db.mjs.";
+      "По умолчанию обновляется только F_ckCensor. Для новых замен выберите локальный файл и проверьте Spotify ID. Автозамена и список сохранённых замен ограничены треками F_ckCensor. Для конвертации сторонних каталогов используется отдельный скрипт scripts/convert-ym-db.mjs.";
     remoteCard.appendChild(remoteHint);
     body.appendChild(remoteCard);
   }
@@ -1989,7 +2311,7 @@ export class LibertyPanel {
     addToggle("Синхронизировать текст песни в штатном разделе Spotify", settings.enableSyncedLyrics, (v) =>
       this.store.updateSettings({ enableSyncedLyrics: v })
     );
-    addToggle("Автоматически обновлять SpotifyLibertyDB при запуске (раз в 30 мин)", settings.autoRefreshRemoteDb, (v) =>
+    addToggle("Обновлять каталог при запуске", settings.autoRefreshRemoteDb, (v) =>
       this.store.updateSettings({ autoRefreshRemoteDb: v })
     );
 
@@ -2043,53 +2365,23 @@ export class LibertyPanel {
     offField.appendChild(offRange);
     card.appendChild(offField);
 
-    let candidate = settings.remoteLibertyDbUrl;
-    card.appendChild(this.makeTextField("Источник SpotifyLibertyDB", candidate, "https://…/list.json", v => { candidate = v.trim(); }));
-    const applyUrl = document.createElement("button");
-    applyUrl.className = "sl-btn";
-    applyUrl.textContent = "Применить адрес базы";
-    const warning = document.createElement("div");
-    warning.className = "sl-hint";
-    card.appendChild(warning);
-    let pendingUrl = "";
-    applyUrl.onclick = () => {
-      const check = validateHttpsAudioUrl(candidate);
-      if (!check.valid || !check.normalized) {
-        this.statusMessage = { ok: false, text: check.error || "Проверьте URL" };
-        this.render();
-        return;
-      }
-      if (check.normalized !== DEFAULT_SETTINGS.remoteLibertyDbUrl && pendingUrl !== check.normalized) {
-        pendingUrl = check.normalized;
-        warning.textContent = `Для адреса ${pendingUrl} нет встроенного эталона SHA-256. Доверяете этому источнику?`;
-        applyUrl.textContent = "Подтвердить сторонний источник";
-        return;
-      }
-      this.store.updateSettings({ remoteLibertyDbUrl: check.normalized });
-      void this.store.refreshRemoteDb(true);
-    };
-    card.appendChild(applyUrl);
-
-    const remoteSt = this.store.getRemoteDb().getState();
     const remoteSyncRow = document.createElement("div");
     remoteSyncRow.className = "sl-row";
     remoteSyncRow.style.marginTop = "8px";
     const remoteMetaText = document.createElement("div");
     remoteMetaText.className = "sl-hint";
     remoteMetaText.style.flex = "1";
-    remoteMetaText.textContent = remoteSt.activeCount > 0
-      ? `База v${remoteSt.schemaVersion ?? "?"}: ${remoteSt.activeCount} замен • Обновлено: ${remoteSt.fetchedAt ? new Date(remoteSt.fetchedAt).toLocaleString("ru-RU") : "—"}`
-      : remoteSt.lastError || "База ещё не загружена.";
+    remoteMetaText.textContent = `F_ckCensor · ${this.store.catalog.rows.size} записей`;
     remoteSyncRow.appendChild(remoteMetaText);
 
     const refreshSettingsBtn = document.createElement("button");
     refreshSettingsBtn.type = "button";
     refreshSettingsBtn.className = "sl-btn sl-btn-primary";
-    refreshSettingsBtn.textContent = "Обновить SpotifyLibertyDB";
+    refreshSettingsBtn.textContent = "Обновить каталог";
     refreshSettingsBtn.disabled = this.busy;
     refreshSettingsBtn.onclick = async () => {
       this.busy = true;
-      this.statusMessage = { ok: true, text: "Обновление SpotifyLibertyDB…" };
+      this.statusMessage = { ok: true, text: "Обновление каталога…" };
       this.render();
       try {
         const res = await this.store.refreshRemoteDb(true);
@@ -2109,7 +2401,7 @@ export class LibertyPanel {
       <strong>Интеграция со штатным плеером, текстом и базой</strong>
       <div class="sl-hint">
         • Управление (Play/Pause, пробел, прогресс и перемотка, громкость, Next/Prev, повтор, очередь) и синхронизированный текст работают в штатном интерфейсе Spotify.<br/>
-        • Рабочая база использует только проверенные Spotify Track ID. Пользовательские записи имеют приоритет над удалённой базой SpotifyLibertyDB.
+        • Совпадение ID не подтверждает отсутствие цензуры. Пользовательские записи имеют приоритет над удалённой базой SpotifyLibertyDB.
       </div>
     `;
     body.appendChild(infoCard);
